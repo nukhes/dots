@@ -1,4 +1,4 @@
 alias config='git --git-dir=$HOME/.cfg/ --work-tree=$HOME'
 alias ll='ls -lah'
 alias gs='git status'
-
+alias upd='pkg update && pkg upgrade'
