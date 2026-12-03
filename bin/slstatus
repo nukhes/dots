@@ -1,0 +1,440 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""Lightweight slstatus-style status bar daemon for dwm (Termux/Linux).
+
+Updates the X11 root window WM_NAME directly via libX11 (ctypes), keeping a
+single persistent connection and reading /proc and /sys in-process with zero
+subprocess forks per tick.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+# ---------------------------------------------------------------------------
+# Configuration (edit here, slstatus config.h style)
+# ---------------------------------------------------------------------------
+DEFAULT_INTERVAL = float(os.environ.get("SLSTATUS_INTERVAL", "2.0"))
+SEPARATOR = " | "
+DATE_FORMAT = "%a %d/%m %H:%M"
+
+# ---------------------------------------------------------------------------
+# X11 root window writer (persistent libX11 connection)
+# ---------------------------------------------------------------------------
+class X11RootStatus:
+    def __init__(self, display: str | None = None, retries: int = 10) -> None:
+        self._lib = self._load_libx11()
+        self._lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self._lib.XOpenDisplay.restype = ctypes.c_void_p
+        self._lib.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        self._lib.XDefaultScreen.restype = ctypes.c_int
+        self._lib.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.XRootWindow.restype = ctypes.c_ulong
+        self._lib.XStoreName.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_char_p,
+        ]
+        self._lib.XStoreName.restype = ctypes.c_int
+        self._lib.XFlush.argtypes = [ctypes.c_void_p]
+        self._lib.XFlush.restype = ctypes.c_int
+        self._lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self._lib.XCloseDisplay.restype = ctypes.c_int
+
+        disp_bytes = display.encode("utf-8") if display else None
+        self._dpy = None
+        for attempt in range(max(1, retries)):
+            self._dpy = self._lib.XOpenDisplay(disp_bytes)
+            if self._dpy:
+                break
+            if attempt + 1 < retries:
+                time.sleep(0.2)
+
+        if not self._dpy:
+            target = display or os.environ.get("DISPLAY", "<unset>")
+            raise RuntimeError(f"cannot open X11 display: {target}")
+
+        screen = self._lib.XDefaultScreen(self._dpy)
+        self._root = self._lib.XRootWindow(self._dpy, screen)
+        self._last_text: str | None = None
+
+    @staticmethod
+    def _load_libx11() -> ctypes.CDLL:
+        for name in ("libX11.so.6", "libX11.so"):
+            try:
+                return ctypes.CDLL(name)
+            except OSError:
+                continue
+        raise RuntimeError("libX11 shared library not found")
+
+    def set_name(self, text: str) -> None:
+        if text == self._last_text or not self._dpy:
+            return
+        self._lib.XStoreName(self._dpy, self._root, text.encode("utf-8", "replace"))
+        self._lib.XFlush(self._dpy)
+        self._last_text = text
+
+    def close(self, clear: bool = True) -> None:
+        if not self._dpy:
+            return
+        try:
+            if clear:
+                self._lib.XStoreName(self._dpy, self._root, b"")
+                self._lib.XFlush(self._dpy)
+        finally:
+            self._lib.XCloseDisplay(self._dpy)
+            self._dpy = None
+
+
+# ---------------------------------------------------------------------------
+# Metric collectors (/proc & /sys)
+# ---------------------------------------------------------------------------
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+
+
+def _fmt_rate(bps: float) -> str:
+    if bps < 1024:
+        return f"{int(bps)}B"
+    if bps < 1024 * 1024:
+        return f"{bps / 1024:.0f}K"
+    if bps < 1024 * 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f}M"
+    return f"{bps / (1024 * 1024 * 1024):.1f}G"
+
+
+class SystemMetrics:
+    def __init__(self) -> None:
+        self._prev_cpu: tuple[int, int] | None = None
+        self._prev_net: tuple[str, int, int, float] | None = None
+        self._thermal_path = self._detect_thermal_zone()
+        self._battery_dir = self._detect_battery_dir()
+
+    @staticmethod
+    def _detect_thermal_zone() -> Path | None:
+        base = Path("/sys/class/thermal")
+        if not base.is_dir():
+            return None
+
+        preferred = ("big", "cpu", "soc", "x86_pkg_temp", "k10temp", "coretemp", "little")
+        zones: list[tuple[int, Path]] = []
+        for zone in sorted(base.glob("thermal_zone*")):
+            temp_file = zone / "temp"
+            if not temp_file.is_file():
+                continue
+            ztype = (_read_text(zone / "type") or "").lower()
+            rank = len(preferred)
+            for idx, key in enumerate(preferred):
+                if key in ztype:
+                    rank = idx
+                    break
+            zones.append((rank, temp_file))
+
+        if not zones:
+            return None
+        zones.sort(key=lambda item: item[0])
+        return zones[0][1]
+
+    @staticmethod
+    def _detect_battery_dir() -> Path | None:
+        base = Path("/sys/class/power_supply")
+        if not base.is_dir():
+            return None
+        for name in ("battery", "BAT0", "BAT1"):
+            candidate = base / name
+            if (candidate / "capacity").is_file():
+                return candidate
+        for candidate in sorted(base.iterdir()):
+            if (candidate / "capacity").is_file():
+                return candidate
+        return None
+
+    def _sample_cpu(self) -> tuple[int, int] | None:
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                line = fh.readline()
+        except OSError:
+            return None
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "cpu":
+            return None
+        vals = [int(x) for x in parts[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        return total, idle
+
+    def prime(self, delay: float = 0.12) -> None:
+        """Take an initial baseline sample for delta-based metrics (used with --once)."""
+        self._prev_cpu = self._sample_cpu()
+        self._read_net_counters()
+        time.sleep(delay)
+
+    def cpu_perc(self) -> str | None:
+        cur = self._sample_cpu()
+        if cur is None:
+            return None
+        if self._prev_cpu is None:
+            self._prev_cpu = cur
+            return "CPU --%"
+        prev_total, prev_idle = self._prev_cpu
+        self._prev_cpu = cur
+        d_total = cur[0] - prev_total
+        d_idle = cur[1] - prev_idle
+        if d_total <= 0:
+            return "CPU 0%"
+        usage = max(0.0, min(100.0, 100.0 * (d_total - d_idle) / d_total))
+        return f"CPU {usage:2.0f}%"
+
+    def ram_usage(self) -> str | None:
+        info: dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    key, _, rest = line.partition(":")
+                    if key in ("MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"):
+                        info[key] = int(rest.split()[0])
+        except OSError:
+            return None
+
+        total_kb = info.get("MemTotal", 0)
+        if total_kb <= 0:
+            return None
+        if "MemAvailable" in info:
+            avail_kb = info["MemAvailable"]
+        else:
+            avail_kb = info.get("MemFree", 0) + info.get("Buffers", 0) + info.get("Cached", 0)
+
+        used_gb = max(0, total_kb - avail_kb) / (1024 * 1024)
+        total_gb = total_kb / (1024 * 1024)
+        return f"RAM {used_gb:.1f}/{total_gb:.1f}G"
+
+    def cpu_temp(self) -> str | None:
+        if not self._thermal_path:
+            return None
+        raw = _read_text(self._thermal_path)
+        if not raw:
+            return None
+        try:
+            val = int(raw)
+        except ValueError:
+            return None
+        celsius = val / 1000.0 if abs(val) > 1000 else float(val)
+        return f"{celsius:.0f}C"
+
+    def _read_net_counters(self) -> tuple[str, int, int] | None:
+        try:
+            lines = Path("/proc/net/dev").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+
+        ignored_prefixes = (
+            "lo",
+            "dummy",
+            "ifb",
+            "tunl",
+            "gre",
+            "erspan",
+            "ip_vti",
+            "ip6",
+            "sit",
+            "p2p",
+            "wifi-aware",
+            "umts_dummy",
+            "docker",
+            "veth",
+            "br-",
+        )
+        preferred_prefixes = ("wlan", "wl", "eth", "en", "usb", "rmnet", "tun")
+
+        candidates: list[tuple[int, int, str, int, int]] = []
+        for line in lines[2:]:
+            if ":" not in line:
+                continue
+            iface, stats = line.split(":", 1)
+            iface = iface.strip()
+            if not iface or iface.startswith(ignored_prefixes):
+                continue
+            cols = stats.split()
+            if len(cols) < 9:
+                continue
+            rx, tx = int(cols[0]), int(cols[8])
+            oper = _read_text(Path("/sys/class/net") / iface / "operstate") or ""
+            is_up = 0 if oper == "up" else 1
+            pref = next(
+                (i for i, p in enumerate(preferred_prefixes) if iface.startswith(p)),
+                len(preferred_prefixes),
+            )
+            if is_up == 0 or (rx + tx) > 0:
+                candidates.append((is_up, pref, iface, rx, tx))
+
+        if not candidates:
+            return None
+        # Prefer interfaces that are UP, then preferred type, then highest traffic.
+        candidates.sort(key=lambda c: (c[0], c[1], -(c[3] + c[4])))
+        _, _, iface, rx, tx = candidates[0]
+        now = time.monotonic()
+        if self._prev_net is None:
+            self._prev_net = (iface, rx, tx, now)
+        return iface, rx, tx
+
+    def net_speed(self) -> str | None:
+        cur = self._read_net_counters()
+        if cur is None:
+            return "NET off"
+        iface, rx, tx = cur
+        now = time.monotonic()
+        if self._prev_net is None or self._prev_net[0] != iface:
+            self._prev_net = (iface, rx, tx, now)
+            return "NET 0B/0B"
+
+        _, prev_rx, prev_tx, prev_t = self._prev_net
+        dt = now - prev_t
+        self._prev_net = (iface, rx, tx, now)
+        if dt <= 0:
+            return "NET 0B/0B"
+        rx_rate = max(0.0, (rx - prev_rx) / dt)
+        tx_rate = max(0.0, (tx - prev_tx) / dt)
+        return f"NET {_fmt_rate(rx_rate)}/{_fmt_rate(tx_rate)}"
+
+    def battery(self) -> str | None:
+        if not self._battery_dir:
+            return None
+        cap = _read_text(self._battery_dir / "capacity")
+        if not cap:
+            return None
+        status = (_read_text(self._battery_dir / "status") or "").lower()
+        if status == "charging":
+            suffix = "+"
+        elif status == "discharging":
+            suffix = "-"
+        else:
+            suffix = ""
+        return f"BAT {cap}%{suffix}"
+
+    def disk_free(self, path: str = "~") -> str | None:
+        try:
+            st = os.statvfs(os.path.expanduser(path))
+        except OSError:
+            return None
+        avail_gb = (st.f_bavail * st.f_frsize) / (1024**3)
+        return f"DSK {avail_gb:.0f}G"
+
+    def load_avg(self) -> str | None:
+        try:
+            load1 = os.getloadavg()[0]
+        except OSError:
+            return None
+        return f"LD {load1:.2f}"
+
+    def datetime_str(self) -> str:
+        return time.strftime(DATE_FORMAT)
+
+
+def build_status(metrics: SystemMetrics) -> str:
+    # Reorder or add optional collectors (metrics.disk_free, metrics.load_avg) here.
+    collectors: list[Callable[[], str | None]] = [
+        metrics.cpu_perc,
+        metrics.ram_usage,
+        metrics.cpu_temp,
+        metrics.net_speed,
+        metrics.battery,
+        metrics.datetime_str,
+    ]
+    parts = [val for fn in collectors if (val := fn())]
+    return " " + SEPARATOR.join(parts) + " "
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="slstatus",
+        description="Lightweight slstatus-style status monitor for dwm.",
+    )
+    parser.add_argument(
+        "-s",
+        "--stdout",
+        action="store_true",
+        help="Write status to stdout instead of X11 root window.",
+    )
+    parser.add_argument(
+        "-1",
+        "--once",
+        action="store_true",
+        help="Update status once and exit.",
+    )
+    parser.add_argument(
+        "-i",
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL,
+        help=f"Refresh interval in seconds (default: {DEFAULT_INTERVAL}).",
+    )
+    parser.add_argument(
+        "-d",
+        "--display",
+        default=None,
+        help="X11 display name (defaults to $DISPLAY).",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    interval = max(0.25, args.interval)
+
+    running = True
+
+    def _stop(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGHUP, _stop)
+
+    x11: X11RootStatus | None = None
+    if not args.stdout:
+        try:
+            x11 = X11RootStatus(display=args.display)
+        except RuntimeError as exc:
+            print(f"slstatus: {exc}", file=sys.stderr)
+            return 1
+
+    metrics = SystemMetrics()
+    metrics.prime(delay=0.15)
+
+    try:
+        while running:
+            t0 = time.monotonic()
+            text = build_status(metrics)
+            if args.stdout:
+                print(text.strip(), flush=True)
+            elif x11 is not None:
+                x11.set_name(text)
+
+            if args.once:
+                break
+
+            elapsed = time.monotonic() - t0
+            sleep_for = max(0.05, interval - elapsed)
+            # Wake up promptly on signal.
+            deadline = time.monotonic() + sleep_for
+            while running and time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
+    finally:
+        if x11 is not None:
+            x11.close(clear=not args.once)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

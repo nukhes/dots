@@ -1,0 +1,38 @@
+#!/data/data/com.termux/files/usr/bin/pulseaudio -nF
+# PulseAudio user session script (Termux / X11 / proot)
+
+.fail
+
+### Restore per-device, per-stream, and per-card settings
+load-module module-device-restore
+load-module module-stream-restore
+load-module module-card-restore
+load-module module-augment-properties
+load-module module-switch-on-port-available
+
+### Local Unix socket (used natively by Termux & X11 apps)
+load-module module-native-protocol-unix
+
+### Loopback TCP socket (used by proot/chroot Linux sessions via PULSE_SERVER=127.0.0.1)
+load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1
+
+### Routing, fallback, and power management
+load-module module-default-device-restore
+load-module module-always-sink
+load-module module-intended-roles
+load-module module-suspend-on-idle
+load-module module-role-cork
+load-module module-filter-heuristics
+load-module module-filter-apply
+
+### Android audio output: prefer AAudio (48 kHz, low latency), fallback to OpenSL ES
+.nofail
+.ifexists module-aaudio-sink.so
+load-module module-aaudio-sink
+.else
+load-module module-sles-sink
+.endif
+.fail
+
+### Optional microphone input (uncomment if needed; triggers Android mic indicator)
+#load-module module-sles-source
