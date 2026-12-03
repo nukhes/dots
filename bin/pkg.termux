@@ -1,0 +1,26 @@
+pkg update -y && pkg install -y x11-repo glibc-repo && pkg update -y
+pkg upgrade -y
+pkg install <PACKAGES> -y
+dwm
+chromium
+virglrenderer-mesa-zink
+vulkan-loader-android
+mesa-vulkan-icd-freedreno
+texlive-installer
+termux-x11-nightly
+zathura
+zathura-pdf-mupdf
+python
+proot
+ca-certificates
+mosh
+neovim
+tmux
+git
+ripgrep
+silversearcher-ag
+fd
+fzf
+openssh
+curl
+glibc-runner
