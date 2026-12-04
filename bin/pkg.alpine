@@ -13,3 +13,9 @@ python3
 ripgrep
 the_silver_searcher
 tmux
+dwm
+dbus-x11
+setxkbmap
+udiskie
+pipewire
+pipewire-pulse
