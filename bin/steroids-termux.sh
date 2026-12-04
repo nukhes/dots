@@ -1,3 +1,8 @@
+#!/bin/sh
+# Run with tsu (root)
+
+set -eu
+
 pm trim-caches 4G
 am kill-all
 
