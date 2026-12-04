@@ -11,6 +11,7 @@ termux-x11-nightly
 zathura
 zathura-pdf-mupdf
 python
+pipewire
 proot
 ca-certificates
 mosh
