@@ -1,7 +1,15 @@
 pkg update -y && pkg install -y x11-repo glibc-repo && pkg update -y
 pkg upgrade -y
 pkg install <PACKAGES> -y
-dwm
+# Suckless build dependencies (dwm, dmenu, st built from ~/src/suckless via ~/bin/suckless)
+clang
+make
+pkg-config
+libx11
+libxft
+libxinerama
+fontconfig
+freetype
 chromium
 mesa
 vulkan-loader-generic

@@ -1,0 +1,467 @@
+#!/bin/sh
+# termux-x11-prefs: Declarative, idempotent Termux:X11 preference reconciler.
+#
+# Resolves layered key=value configs in deterministic order:
+#   1. $XDG_CONFIG_HOME/termux-x11/base.conf
+#   2. $XDG_CONFIG_HOME/termux-x11/profiles/<profile>.conf
+#   3. $XDG_CONFIG_HOME/termux-x11/local.conf          (optional machine overrides)
+#   4. Explicit --set KEY=VALUE overrides              (repeatable)
+#
+# On `apply`, queries live `termux-x11-preference list` first and sends ONLY
+# differing keys in a single batched invocation (0 writes when already converged).
+#
+# Strictly POSIX sh (no bashisms, no eval).
+
+set -eu
+
+SCRIPT_NAME="$(basename -- "$0")"
+CONFIG_DIR="${TERMUX_X11_PREFS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/termux-x11}"
+BASE_FILE="$CONFIG_DIR/base.conf"
+PROFILES_DIR="$CONFIG_DIR/profiles"
+LOCAL_FILE="$CONFIG_DIR/local.conf"
+DEFAULT_FILE="$CONFIG_DIR/default-profile"
+
+if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+    SYS_PREFIX="$PREFIX"
+elif [ -d /data/data/com.termux/files/usr ]; then
+    SYS_PREFIX="/data/data/com.termux/files/usr"
+else
+    SYS_PREFIX="/usr"
+fi
+
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+    WORK_TMPDIR="$TMPDIR"
+elif [ -d "$SYS_PREFIX/tmp" ]; then
+    WORK_TMPDIR="$SYS_PREFIX/tmp"
+else
+    WORK_TMPDIR="/tmp"
+fi
+
+WORK_DIR=""
+cleanup_workdir() {
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+}
+trap cleanup_workdir EXIT
+
+die() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 1
+}
+
+run_with_timeout() {
+    _rwt_sec="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 1 "$_rwt_sec" "$@"
+    else
+        "$@"
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME <command> [PROFILE] [OPTIONS]
+
+Declarative, idempotent preference manager for Termux:X11.
+
+Commands:
+  apply [PROFILE]         Reconcile live Termux:X11 preferences to PROFILE
+                          (applies only differing keys in one batch; no-op if converged)
+  diff  [PROFILE]         Show live vs. desired drift (exit 0 = converged, 1 = drifted)
+  show  [PROFILE]         Print resolved key=value set for PROFILE
+  profiles                List available profiles in $PROFILES_DIR
+  default [PROFILE]       Show or set the persistent default profile
+  current                 Print live Termux:X11 preferences (termux-x11-preference list)
+
+Options:
+  --set KEY=VALUE         Override a preference key (repeatable)
+  --dry-run               (apply) Show changes without writing
+  --force                 (apply) Write all resolved keys unconditionally
+  --verify                (apply) Re-read live preferences to verify convergence
+  -q, --quiet             Suppress informational output
+  -h, --help              Show this help message
+
+Profile resolution order (when PROFILE is omitted):
+  1. DWM_X11_PROFILE environment variable
+  2. $DEFAULT_FILE (if present)
+  3. desktop
+
+Config layers (later wins):
+  1. $BASE_FILE
+  2. $PROFILES_DIR/<profile>.conf
+  3. $LOCAL_FILE (optional)
+  4. --set KEY=VALUE overrides
+EOF
+}
+
+resolve_default_profile() {
+    if [ -n "${DWM_X11_PROFILE:-}" ]; then
+        printf '%s\n' "$DWM_X11_PROFILE"
+        return 0
+    fi
+    if [ -r "$DEFAULT_FILE" ]; then
+        _rdp_val="$(sed -n '/^[[:space:]]*#/d; /^[[:space:]]*$/d; s/^[[:space:]]*//; s/[[:space:]]*$//; p; q' "$DEFAULT_FILE")"
+        if [ -n "$_rdp_val" ]; then
+            printf '%s\n' "$_rdp_val"
+            return 0
+        fi
+    fi
+    printf 'desktop\n'
+}
+
+validate_profile_name() {
+    case "$1" in
+        ""|*/*|*..*|*[!A-Za-z0-9._-]*)
+            die "invalid profile name: '$1'"
+            ;;
+    esac
+}
+
+profile_file_for() {
+    validate_profile_name "$1"
+    printf '%s/%s.conf\n' "$PROFILES_DIR" "$1"
+}
+
+init_workdir() {
+    if [ -z "$WORK_DIR" ]; then
+        WORK_DIR="$WORK_TMPDIR/${SCRIPT_NAME}.$$"
+        mkdir -p -m 0700 "$WORK_DIR"
+    fi
+}
+
+# Build merged key=value file in $WORK_DIR/desired.kv (deduplicated, ordered)
+build_desired() {
+    _bd_profile="$1"
+    _bd_overrides="$2"
+    _bd_pfile="$(profile_file_for "$_bd_profile")"
+
+    [ -r "$_bd_pfile" ] || die "profile '$_bd_profile' not found (expected $_bd_pfile)"
+
+    init_workdir
+    _bd_out="$WORK_DIR/desired.kv"
+
+    set --
+    [ -r "$BASE_FILE" ] && set -- "$@" "$BASE_FILE"
+    set -- "$@" "$_bd_pfile"
+    [ -r "$LOCAL_FILE" ] && set -- "$@" "$LOCAL_FILE"
+    [ -s "$_bd_overrides" ] && set -- "$@" "$_bd_overrides"
+
+    awk '
+        {
+            sub(/\r$/, "")
+            if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+            pos = index($0, "=")
+            if (pos <= 1) next
+            k = substr($0, 1, pos - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+            v = substr($0, pos + 1)
+            if (k == "") next
+            if (!(k in seen)) {
+                seen[k] = 1
+                order[++n] = k
+            }
+            val[k] = v
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                printf "%s=%s\n", k, val[k]
+            }
+        }
+    ' "$@" >"$_bd_out"
+
+    printf '%s\n' "$_bd_out"
+}
+
+fetch_live() {
+    init_workdir
+    _fl_out="$WORK_DIR/live.raw"
+    command -v termux-x11-preference >/dev/null 2>&1 || return 127
+    if ! run_with_timeout 6 termux-x11-preference list >"$_fl_out" 2>/dev/null; then
+        return 1
+    fi
+    [ -s "$_fl_out" ] || return 1
+    printf '%s\n' "$_fl_out"
+}
+
+# Compute diff between live.raw (if non-empty) and desired.kv.
+# Outputs:
+#   $WORK_DIR/changes.pairs  -> alternating lines: key\nvalue\n (safe for any chars)
+#   $WORK_DIR/changes.report -> human-readable diff lines
+#   prints change count on stdout
+compute_diff() {
+    _cd_live="$1"
+    _cd_desired="$2"
+    _cd_force="$3"
+
+    init_workdir
+    _cd_pairs="$WORK_DIR/changes.pairs"
+    _cd_report="$WORK_DIR/changes.report"
+    : >"$_cd_pairs"
+    : >"$_cd_report"
+
+    awk -v force="$_cd_force" -v pairs_file="$_cd_pairs" -v report_file="$_cd_report" '
+        FNR == NR {
+            sub(/\r$/, "")
+            if (length($0) >= 5 && substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") {
+                pos = index($0, "\"=\"")
+                if (pos > 1) {
+                    k = substr($0, 2, pos - 2)
+                    v = substr($0, pos + 3, length($0) - pos - 3)
+                    live[k] = v
+                    has_live[k] = 1
+                }
+            }
+            next
+        }
+        {
+            sub(/\r$/, "")
+            pos = index($0, "=")
+            if (pos <= 1) next
+            k = substr($0, 1, pos - 1)
+            v = substr($0, pos + 1)
+            if (force == 1 || !(k in has_live) || live[k] != v) {
+                printf "%s\n%s\n", k, v >> pairs_file
+                cur = (k in has_live) ? live[k] : "<unset>"
+                printf "  ~ %s: \"%s\" -> \"%s\"\n", k, cur, v >> report_file
+                changed++
+            }
+        }
+        END {
+            printf "%d\n", changed + 0
+        }
+    ' "$_cd_live" "$_cd_desired"
+}
+
+cmd_profiles() {
+    _cp_def="$(resolve_default_profile)"
+    if [ ! -d "$PROFILES_DIR" ]; then
+        die "profiles directory not found: $PROFILES_DIR"
+    fi
+    for _cp_f in "$PROFILES_DIR"/*.conf; do
+        [ -f "$_cp_f" ] || continue
+        _cp_name="$(basename -- "$_cp_f" .conf)"
+        _cp_desc="$(sed -n '/^#[[:space:]]*Profile:/d; s/^#[[:space:]]*//p' "$_cp_f" | head -n 1)"
+        _cp_mark=" "
+        [ "$_cp_name" = "$_cp_def" ] && _cp_mark="*"
+        printf '%s %-14s %s\n' "$_cp_mark" "$_cp_name" "$_cp_desc"
+    done
+}
+
+cmd_default() {
+    if [ -z "${1:-}" ]; then
+        resolve_default_profile
+        return 0
+    fi
+    _cdef_p="$1"
+    _cdef_f="$(profile_file_for "$_cdef_p")"
+    [ -r "$_cdef_f" ] || die "profile '$_cdef_p' not found (expected $_cdef_f)"
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$_cdef_p" >"$DEFAULT_FILE"
+    [ "$OPT_QUIET" -eq 0 ] && printf 'Default Termux:X11 profile set to: %s\n' "$_cdef_p"
+    return 0
+}
+
+cmd_current() {
+    command -v termux-x11-preference >/dev/null 2>&1 || die "'termux-x11-preference' not found in PATH"
+    exec termux-x11-preference list
+}
+
+cmd_show() {
+    _cs_desired="$(build_desired "$1" "$2")"
+    cat "$_cs_desired"
+}
+
+cmd_diff() {
+    _cdiff_profile="$1"
+    _cdiff_overrides="$2"
+    _cdiff_desired="$(build_desired "$_cdiff_profile" "$_cdiff_overrides")"
+
+    if ! _cdiff_live="$(fetch_live)"; then
+        printf '%s: unable to query live preferences (termux-x11-preference list failed)\n' "$SCRIPT_NAME" >&2
+        exit 2
+    fi
+
+    _cdiff_n="$(compute_diff "$_cdiff_live" "$_cdiff_desired" 0)"
+    if [ "$_cdiff_n" -eq 0 ]; then
+        [ "$OPT_QUIET" -eq 0 ] && printf 'Profile "%s": converged (0 differences)\n' "$_cdiff_profile"
+        return 0
+    fi
+
+    if [ "$OPT_QUIET" -eq 0 ]; then
+        printf 'Profile "%s": %s preference(s) drifted:\n' "$_cdiff_profile" "$_cdiff_n"
+        cat "$WORK_DIR/changes.report"
+    fi
+    return 1
+}
+
+apply_pairs_file() {
+    _apf_pairs="$1"
+    set --
+    while IFS= read -r _apf_k && IFS= read -r _apf_v; do
+        case "$_apf_v" in
+            *:*)
+                printf '%s: value for "%s" contains ":", which termux-x11-preference truncates: %s\n' \
+                    "$SCRIPT_NAME" "$_apf_k" "$_apf_v" >&2
+                return 1
+                ;;
+        esac
+        set -- "$@" "${_apf_k}:${_apf_v}"
+    done <"$_apf_pairs"
+
+    [ $# -gt 0 ] || return 0
+    run_with_timeout 10 termux-x11-preference "$@"
+}
+
+cmd_apply() {
+    _ca_profile="$1"
+    _ca_overrides="$2"
+    _ca_desired="$(build_desired "$_ca_profile" "$_ca_overrides")"
+
+    command -v termux-x11-preference >/dev/null 2>&1 || die "'termux-x11-preference' not found in PATH"
+
+    _ca_live=""
+    _ca_force="$OPT_FORCE"
+    if [ "$_ca_force" -eq 0 ]; then
+        if ! _ca_live="$(fetch_live)"; then
+            [ "$OPT_QUIET" -eq 0 ] && printf '%s: live list unavailable; applying full profile "%s"\n' "$SCRIPT_NAME" "$_ca_profile" >&2
+            _ca_live="$WORK_DIR/empty.live"
+            : >"$_ca_live"
+            _ca_force=1
+        fi
+    else
+        _ca_live="$WORK_DIR/empty.live"
+        : >"$_ca_live"
+    fi
+
+    _ca_n="$(compute_diff "$_ca_live" "$_ca_desired" "$_ca_force")"
+    if [ "$_ca_n" -eq 0 ]; then
+        [ "$OPT_QUIET" -eq 0 ] && printf 'Profile "%s": already converged (0 changes)\n' "$_ca_profile"
+        return 0
+    fi
+
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        printf 'Profile "%s" (dry-run): %s change(s) would be applied:\n' "$_ca_profile" "$_ca_n"
+        cat "$WORK_DIR/changes.report"
+        return 0
+    fi
+
+    if ! _ca_out="$(apply_pairs_file "$WORK_DIR/changes.pairs" 2>&1)"; then
+        printf '%s: failed to apply preferences for profile "%s":\n%s\n' "$SCRIPT_NAME" "$_ca_profile" "$_ca_out" >&2
+        return 1
+    fi
+    # termux-x11-preference may exit 0 while printing "unrecognised option" / "can not be set"
+    case "$_ca_out" in
+        *"unrecognised option"*|*"can not be set"*)
+            printf '%s: termux-x11-preference rejected one or more keys for profile "%s":\n%s\n' \
+                "$SCRIPT_NAME" "$_ca_profile" "$_ca_out" >&2
+            return 1
+            ;;
+    esac
+
+    if [ "$OPT_QUIET" -eq 0 ]; then
+        printf 'Profile "%s": applied %s change(s)\n' "$_ca_profile" "$_ca_n"
+    fi
+
+    if [ "$OPT_VERIFY" -eq 1 ]; then
+        if ! _ca_post="$(fetch_live)"; then
+            printf '%s: verify failed (could not re-read live preferences)\n' "$SCRIPT_NAME" >&2
+            return 1
+        fi
+        _ca_rem="$(compute_diff "$_ca_post" "$_ca_desired" 0)"
+        if [ "$_ca_rem" -ne 0 ]; then
+            printf '%s: verify failed — %s preference(s) still drifted after apply:\n' "$SCRIPT_NAME" "$_ca_rem" >&2
+            cat "$WORK_DIR/changes.report" >&2
+            return 1
+        fi
+        [ "$OPT_QUIET" -eq 0 ] && printf 'Profile "%s": verified converged\n' "$_ca_profile"
+    fi
+
+    return 0
+}
+
+main() {
+    OPT_DRY_RUN=0
+    OPT_FORCE=0
+    OPT_VERIFY=0
+    OPT_QUIET=0
+
+    [ $# -gt 0 ] || { usage; exit 0; }
+
+    _m_cmd="$1"
+    shift
+
+    case "$_m_cmd" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        apply|diff|show|profiles|default|current)
+            ;;
+        *)
+            die "unknown command: '$_m_cmd' (use --help)"
+            ;;
+    esac
+
+    init_workdir
+    _m_overrides="$WORK_DIR/overrides.kv"
+    : >"$_m_overrides"
+    _m_profile=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --set)
+                [ $# -ge 2 ] || die "--set requires KEY=VALUE"
+                case "$2" in
+                    *=*) printf '%s\n' "$2" >>"$_m_overrides" ;;
+                    *)   die "invalid --set argument (expected KEY=VALUE): $2" ;;
+                esac
+                shift 2
+                ;;
+            --dry-run) OPT_DRY_RUN=1; shift ;;
+            --force)   OPT_FORCE=1; shift ;;
+            --verify)  OPT_VERIFY=1; shift ;;
+            -q|--quiet) OPT_QUIET=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*)
+                die "unknown option: $1 (use --help)"
+                ;;
+            *)
+                if [ -z "$_m_profile" ]; then
+                    _m_profile="$1"
+                else
+                    die "unexpected extra argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    case "$_m_cmd" in
+        profiles)
+            cmd_profiles
+            ;;
+        current)
+            cmd_current
+            ;;
+        default)
+            cmd_default "$_m_profile"
+            ;;
+        show)
+            [ -n "$_m_profile" ] || _m_profile="$(resolve_default_profile)"
+            cmd_show "$_m_profile" "$_m_overrides"
+            ;;
+        diff)
+            [ -n "$_m_profile" ] || _m_profile="$(resolve_default_profile)"
+            cmd_diff "$_m_profile" "$_m_overrides"
+            ;;
+        apply)
+            [ -n "$_m_profile" ] || _m_profile="$(resolve_default_profile)"
+            cmd_apply "$_m_profile" "$_m_overrides"
+            ;;
+    esac
+}
+
+main "$@"

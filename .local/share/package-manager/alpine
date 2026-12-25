@@ -13,10 +13,17 @@ python3
 ripgrep
 the_silver_searcher
 tmux
-dwm
+# Suckless build dependencies (dwm, dmenu, st built from ~/src/suckless via ~/bin/suckless)
+build-base
+pkgconf
+libx11-dev
+libxft-dev
+libxinerama-dev
+fontconfig-dev
+freetype-dev
+ncurses
 dbus-x11
 setxkbmap
 udiskie
 pipewire
 pipewire-pulse
-tmux

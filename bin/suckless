@@ -1,0 +1,584 @@
+#!/bin/sh
+# suckless: System-agnostic POSIX builder and installer for local suckless
+# tools (dwm, dmenu, st) stored in ~/src/suckless.
+#
+# Probes host OS, compiler, pkg-config, X11/Xft/Fontconfig/Freetype/Xinerama
+# headers, and optional libc/linker libraries (-lm, -lrt, -lutil) dynamically
+# so the same source tree compiles cleanly on Termux/Android, Alpine/musl,
+# glibc Linux distros, and BSDs without root or hardcoded paths.
+#
+# Strictly POSIX sh (no bashisms).
+
+set -eu
+
+SCRIPT_NAME="$(basename -- "$0")"
+SRC_ROOT="${SUCKLESS_SRC:-$HOME/src/suckless}"
+INSTALL_PREFIX="${SUCKLESS_PREFIX:-$HOME/.local}"
+DEFAULT_TOOLS="dwm dmenu st"
+
+OPT_CC="${SUCKLESS_CC:-${CC:-}}"
+OPT_KEEP_BUILD=0
+OPT_NO_XINERAMA=0
+OPT_NO_TERMINFO=0
+OPT_SYNC_CONFIG=0
+
+WORK_DIR=""
+cleanup_workdir() {
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+}
+trap cleanup_workdir EXIT
+
+log() {
+    printf '\033[1;32m==>\033[0m %s\n' "$1"
+}
+
+warn() {
+    printf '%s: warning: %s\n' "$SCRIPT_NAME" "$1" >&2
+}
+
+die() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 1
+}
+
+init_workdir() {
+    if [ -z "$WORK_DIR" ]; then
+        _iw_tmp="${TMPDIR:-/tmp}"
+        [ -d "$_iw_tmp" ] && [ -w "$_iw_tmp" ] || _iw_tmp="/tmp"
+        WORK_DIR="$_iw_tmp/${SCRIPT_NAME}.$$"
+        mkdir -p -m 0700 "$WORK_DIR"
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME [COMMAND] [OPTIONS] [TOOLS...]
+
+System-agnostic POSIX builder for suckless tools ($DEFAULT_TOOLS).
+
+Commands:
+  install [TOOLS...]     Build and install into PREFIX/bin (default command)
+  build   [TOOLS...]     Build in-place without installing
+  clean   [TOOLS...]     Remove object files and compiled binaries from source dirs
+  uninstall [TOOLS...]   Remove installed binaries from PREFIX/bin
+  probe                  Show detected OS, toolchain, include/lib flags, and capabilities
+  status                 Show source dirs and currently resolved/installed binaries
+
+Options:
+  --prefix DIR           Install prefix (default: \$SUCKLESS_PREFIX or \$HOME/.local)
+  --src DIR              Source root (default: \$SUCKLESS_SRC or \$HOME/src/suckless)
+  --cc COMPILER          Override C compiler (default: auto-detect cc/clang/gcc)
+  --keep-build           (install) Keep *.o and binaries in source dirs after installing
+  --no-xinerama          Build dwm/dmenu without Xinerama support
+  --no-terminfo          Skip running 'tic -sx st.info' when installing st
+  --sync-config          Copy config.def.h to config.h before building
+  -h, --help             Show this help message
+
+Environment overrides:
+  SUCKLESS_PREFIX        Install prefix (default: \$HOME/.local)
+  SUCKLESS_SRC           Source directory (default: \$HOME/src/suckless)
+  SUCKLESS_CC / CC       C compiler override
+  MAKE                   Make binary override
+  PKG_CONFIG             pkg-config binary override
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# System & toolchain capability probing (zero hardcoded distro assumptions)
+# ---------------------------------------------------------------------------
+detect_os() {
+    if [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux/files/usr ]; then
+        printf 'termux-android\n'
+    else
+        uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || printf 'posix\n'
+    fi
+}
+
+detect_sys_prefix() {
+    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+        printf '%s\n' "$PREFIX"
+    elif [ -d /data/data/com.termux/files/usr ]; then
+        printf '%s\n' /data/data/com.termux/files/usr
+    elif [ -d /usr/X11R6 ]; then
+        printf '%s\n' /usr/X11R6
+    else
+        printf '%s\n' /usr
+    fi
+}
+
+detect_cc() {
+    if [ -n "$OPT_CC" ]; then
+        command -v "$OPT_CC" >/dev/null 2>&1 || die "compiler not found: $OPT_CC"
+        printf '%s\n' "$OPT_CC"
+        return 0
+    fi
+    for _cc in cc clang gcc c99; do
+        if command -v "$_cc" >/dev/null 2>&1; then
+            printf '%s\n' "$_cc"
+            return 0
+        fi
+    done
+    die "no C compiler found in PATH (tried: cc, clang, gcc, c99)"
+}
+
+detect_make() {
+    if [ -n "${MAKE:-}" ]; then
+        command -v "$MAKE" >/dev/null 2>&1 || die "make not found: $MAKE"
+        printf '%s\n' "$MAKE"
+        return 0
+    fi
+    for _mk in make gmake; do
+        if command -v "$_mk" >/dev/null 2>&1; then
+            printf '%s\n' "$_mk"
+            return 0
+        fi
+    done
+    die "no make tool found in PATH (tried: make, gmake)"
+}
+
+detect_pkg_config() {
+    if [ -n "${PKG_CONFIG:-}" ] && command -v "$PKG_CONFIG" >/dev/null 2>&1; then
+        printf '%s\n' "$PKG_CONFIG"
+        return 0
+    fi
+    for _pc in pkg-config pkgconf; do
+        if command -v "$_pc" >/dev/null 2>&1; then
+            printf '%s\n' "$_pc"
+            return 0
+        fi
+    done
+    printf '\n'
+}
+
+# Test whether a linker flag works with $BUILD_CC
+probe_cc_lib() {
+    _pcl_flag="$1"
+    init_workdir
+    _pcl_bin="$WORK_DIR/probe_lib"
+    printf 'int main(void) { return 0; }\n' | \
+        "$BUILD_CC" -x c - $_pcl_flag -o "$_pcl_bin" >/dev/null 2>&1 || return 1
+    rm -f "$_pcl_bin"
+    return 0
+}
+
+# Test whether a C snippet compiles and links with given CFLAGS and LIBS
+probe_cc_compile() {
+    _pcc_code="$1"
+    _pcc_cflags="$2"
+    _pcc_libs="$3"
+    init_workdir
+    _pcc_bin="$WORK_DIR/probe_compile"
+    # Word splitting on flags is intentional
+    # shellcheck disable=SC2086
+    printf '%s\n' "$_pcc_code" | \
+        "$BUILD_CC" -x c $_pcc_cflags - $_pcc_libs -o "$_pcc_bin" >/dev/null 2>&1 || return 1
+    rm -f "$_pcc_bin"
+    return 0
+}
+
+find_inc_dir() {
+    _fid_header="$1"
+    shift
+    for _fid_d in "$@"; do
+        [ -n "$_fid_d" ] || continue
+        if [ -r "$_fid_d/$_fid_header" ]; then
+            printf '%s\n' "$_fid_d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_lib_dir() {
+    _fld_pattern="$1"
+    shift
+    for _fld_d in "$@"; do
+        [ -n "$_fld_d" ] || continue
+        [ -d "$_fld_d" ] || continue
+        for _fld_f in "$_fld_d"/$_fld_pattern; do
+            if [ -e "$_fld_f" ]; then
+                printf '%s\n' "$_fld_d"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+dedup_flags() {
+    # Preserve flag order while removing exact duplicate tokens
+    _df_out=""
+    for _df_tok in $1; do
+        case " $_df_out " in
+            *" $_df_tok "*) ;;
+            *) _df_out="${_df_out:+$_df_out }$_df_tok" ;;
+        esac
+    done
+    printf '%s\n' "$_df_out"
+}
+
+probe_toolchain() {
+    HOST_OS="$(detect_os)"
+    SYS_PREFIX="$(detect_sys_prefix)"
+    BUILD_CC="$(detect_cc)"
+    BUILD_MAKE="$(detect_make)"
+    BUILD_PKGCONF="$(detect_pkg_config)"
+
+    # 1. X11 flags
+    X11_CFLAGS=""
+    X11_LIBS=""
+    if [ -n "$BUILD_PKGCONF" ] && "$BUILD_PKGCONF" --exists x11 2>/dev/null; then
+        X11_CFLAGS="$("$BUILD_PKGCONF" --cflags x11 2>/dev/null || true)"
+        X11_LIBS="$("$BUILD_PKGCONF" --libs x11 2>/dev/null || true)"
+    else
+        _xinc="$(find_inc_dir "X11/Xlib.h" "$SYS_PREFIX/include" /usr/X11R6/include /usr/local/include /usr/include || true)"
+        _xlib="$(find_lib_dir "libX11.*" "$SYS_PREFIX/lib" /usr/X11R6/lib /usr/local/lib /usr/lib /usr/lib64 || true)"
+        [ -n "$_xinc" ] && X11_CFLAGS="-I$_xinc"
+        [ -n "$_xlib" ] && X11_LIBS="-L$_xlib -lX11" || X11_LIBS="-lX11"
+    fi
+
+    # 2. Xft + Fontconfig + Freetype2 flags
+    XFT_CFLAGS=""
+    XFT_LIBS=""
+    if [ -n "$BUILD_PKGCONF" ] && \
+       "$BUILD_PKGCONF" --exists xft fontconfig freetype2 2>/dev/null; then
+        XFT_CFLAGS="$("$BUILD_PKGCONF" --cflags xft fontconfig freetype2 2>/dev/null || true)"
+        XFT_LIBS="$("$BUILD_PKGCONF" --libs xft fontconfig freetype2 2>/dev/null || true)"
+    else
+        _ftinc="$(find_inc_dir "ft2build.h" \
+            "$SYS_PREFIX/include/freetype2" \
+            /usr/include/freetype2 \
+            /usr/X11R6/include/freetype2 \
+            /usr/local/include/freetype2 || true)"
+        [ -n "$_ftinc" ] && XFT_CFLAGS="-I$_ftinc"
+        XFT_LIBS="-lfontconfig -lXft -lfreetype"
+    fi
+
+    # 3. Xinerama (optional, auto-detected)
+    HAS_XINERAMA=0
+    XIN_CFLAGS=""
+    XIN_LIBS=""
+    XIN_CPPFLAGS=""
+    if [ "$OPT_NO_XINERAMA" -eq 0 ]; then
+        if [ -n "$BUILD_PKGCONF" ] && "$BUILD_PKGCONF" --exists xinerama 2>/dev/null; then
+            XIN_CFLAGS="$("$BUILD_PKGCONF" --cflags xinerama 2>/dev/null || true)"
+            XIN_LIBS="$("$BUILD_PKGCONF" --libs xinerama 2>/dev/null || true)"
+            XIN_CPPFLAGS="-DXINERAMA"
+            HAS_XINERAMA=1
+        elif probe_cc_compile \
+            '#include <X11/extensions/Xinerama.h>
+int main(void) { return 0; }' \
+            "$X11_CFLAGS" "$X11_LIBS -lXinerama"; then
+            XIN_LIBS="-lXinerama"
+            XIN_CPPFLAGS="-DXINERAMA"
+            HAS_XINERAMA=1
+        fi
+    fi
+
+    # 4. Standard math / rt / util libs (probed for cross-OS portability)
+    EXTRA_ST_LIBS=""
+    for _sl in -lm -lrt -lutil; do
+        if probe_cc_lib "$_sl"; then
+            EXTRA_ST_LIBS="${EXTRA_ST_LIBS:+$EXTRA_ST_LIBS }$_sl"
+        fi
+    done
+
+    # 5. Compose clean deduplicated INCS & LIBS
+    COMMON_INCS="$(dedup_flags "$X11_CFLAGS $XFT_CFLAGS $XIN_CFLAGS")"
+    DWM_LIBS="$(dedup_flags "$X11_LIBS $XIN_LIBS $XFT_LIBS")"
+    ST_INCS="$(dedup_flags "$X11_CFLAGS $XFT_CFLAGS")"
+    ST_LIBS="$(dedup_flags "$EXTRA_ST_LIBS $X11_LIBS $XFT_LIBS")"
+
+    # BSDs need _BSD_SOURCE in st for openpty/termios declarations
+    ST_EXTRA_CPPFLAGS=""
+    case "$HOST_OS" in
+        *bsd*) ST_EXTRA_CPPFLAGS="-D_BSD_SOURCE" ;;
+    esac
+
+    # Verify core X11/Xft headers are actually usable before building
+    HAS_CORE_HEADERS=0
+    if probe_cc_compile \
+        '#include <X11/Xlib.h>
+#include <X11/Xft/Xft.h>
+int main(void) { return 0; }' \
+        "$ST_INCS" "$X11_LIBS $XFT_LIBS"; then
+        HAS_CORE_HEADERS=1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Tool operations
+# ---------------------------------------------------------------------------
+validate_tool() {
+    _vt_tool="$1"
+    _vt_dir="$SRC_ROOT/$_vt_tool"
+    [ -d "$_vt_dir" ] || die "source directory not found: $_vt_dir"
+    [ -f "$_vt_dir/Makefile" ] || die "missing Makefile in $_vt_dir"
+}
+
+sync_config_if_needed() {
+    _sc_dir="$1"
+    if [ "$OPT_SYNC_CONFIG" -eq 1 ] && [ -f "$_sc_dir/config.def.h" ]; then
+        cp -f "$_sc_dir/config.def.h" "$_sc_dir/config.h"
+    fi
+}
+
+clean_tool() {
+    _ct_tool="$1"
+    validate_tool "$_ct_tool"
+    log "Cleaning $_ct_tool..."
+    "$BUILD_MAKE" -C "$SRC_ROOT/$_ct_tool" clean >/dev/null 2>&1 || true
+}
+
+build_tool() {
+    _bt_tool="$1"
+    validate_tool "$_bt_tool"
+    _bt_dir="$SRC_ROOT/$_bt_tool"
+
+    if [ "$HAS_CORE_HEADERS" -ne 1 ]; then
+        die "missing X11/Xft development headers or libraries (run '$SCRIPT_NAME probe' to inspect)"
+    fi
+
+    sync_config_if_needed "$_bt_dir"
+    # Clean stale objects so switching OS/libc/arch never links mismatched .o files
+    "$BUILD_MAKE" -C "$_bt_dir" clean >/dev/null 2>&1 || true
+
+    log "Building $_bt_tool ($BUILD_CC on $HOST_OS)..."
+    case "$_bt_tool" in
+        dwm|dmenu)
+            "$BUILD_MAKE" -C "$_bt_dir" \
+                CC="$BUILD_CC" \
+                INCS="$COMMON_INCS" \
+                LIBS="$DWM_LIBS" \
+                XINERAMAFLAGS="$XIN_CPPFLAGS" \
+                XINERAMALIBS="$XIN_LIBS" \
+                FREETYPELIBS="$XFT_LIBS" \
+                all
+            ;;
+        st)
+            _bt_cflags="${CFLAGS:--Os}"
+            _bt_cppflags="${CPPFLAGS:-}"
+            [ -n "$ST_EXTRA_CPPFLAGS" ] && _bt_cppflags="${_bt_cppflags:+$_bt_cppflags }$ST_EXTRA_CPPFLAGS"
+            "$BUILD_MAKE" -C "$_bt_dir" \
+                CC="$BUILD_CC" \
+                INCS="$ST_INCS" \
+                LIBS="$ST_LIBS" \
+                CFLAGS="$_bt_cflags" \
+                CPPFLAGS="$_bt_cppflags" \
+                all
+            ;;
+        *)
+            "$BUILD_MAKE" -C "$_bt_dir" \
+                CC="$BUILD_CC" \
+                INCS="$COMMON_INCS" \
+                LIBS="$DWM_LIBS" \
+                all
+            ;;
+    esac
+}
+
+install_binary() {
+    _ib_src="$1"
+    _ib_dest="$2"
+    _ib_fix_shebang="${3:-0}"
+    [ -f "$_ib_src" ] || die "expected build artifact missing: $_ib_src"
+    cp -f "$_ib_src" "$_ib_dest"
+    chmod 755 "$_ib_dest"
+    if [ "$_ib_fix_shebang" -eq 1 ] && [ "$HOST_OS" = "termux-android" ] && \
+       command -v termux-fix-shebang >/dev/null 2>&1; then
+        termux-fix-shebang "$_ib_dest" >/dev/null 2>&1 || true
+    fi
+}
+
+install_tool() {
+    _it_tool="$1"
+    _it_dir="$SRC_ROOT/$_it_tool"
+    _it_bin_dir="$INSTALL_PREFIX/bin"
+
+    build_tool "$_it_tool"
+    mkdir -p "$_it_bin_dir"
+
+    log "Installing $_it_tool -> $_it_bin_dir"
+    case "$_it_tool" in
+        dwm)
+            install_binary "$_it_dir/dwm" "$_it_bin_dir/dwm" 0
+            ;;
+        dmenu)
+            install_binary "$_it_dir/dmenu" "$_it_bin_dir/dmenu" 0
+            install_binary "$_it_dir/stest" "$_it_bin_dir/stest" 0
+            install_binary "$_it_dir/dmenu_path" "$_it_bin_dir/dmenu_path" 1
+            install_binary "$_it_dir/dmenu_run" "$_it_bin_dir/dmenu_run" 1
+            ;;
+        st)
+            install_binary "$_it_dir/st" "$_it_bin_dir/st" 0
+            if [ "$OPT_NO_TERMINFO" -eq 0 ] && [ -f "$_it_dir/st.info" ] && \
+               command -v tic >/dev/null 2>&1; then
+                if [ -z "${TERMINFO:-}" ] && [ "$HOST_OS" != "termux-android" ]; then
+                    mkdir -p "$HOME/.terminfo"
+                    TERMINFO="$HOME/.terminfo" tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
+                        warn "tic failed to install st.info into $HOME/.terminfo"
+                else
+                    tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
+                        warn "tic failed to install st.info"
+                fi
+            fi
+            ;;
+        *)
+            if [ -x "$_it_dir/$_it_tool" ]; then
+                install_binary "$_it_dir/$_it_tool" "$_it_bin_dir/$_it_tool" 0
+            else
+                "$BUILD_MAKE" -C "$_it_dir" PREFIX="$INSTALL_PREFIX" install
+            fi
+            ;;
+    esac
+
+    if [ "$OPT_KEEP_BUILD" -eq 0 ]; then
+        "$BUILD_MAKE" -C "$_it_dir" clean >/dev/null 2>&1 || true
+    fi
+}
+
+uninstall_tool() {
+    _ut_tool="$1"
+    _ut_bin_dir="$INSTALL_PREFIX/bin"
+    log "Uninstalling $_ut_tool from $_ut_bin_dir..."
+    case "$_ut_tool" in
+        dwm)
+            rm -f "$_ut_bin_dir/dwm"
+            ;;
+        dmenu)
+            rm -f "$_ut_bin_dir/dmenu" "$_ut_bin_dir/dmenu_path" "$_ut_bin_dir/dmenu_run" "$_ut_bin_dir/stest"
+            ;;
+        st)
+            rm -f "$_ut_bin_dir/st"
+            ;;
+        *)
+            rm -f "$_ut_bin_dir/$_ut_tool"
+            ;;
+    esac
+}
+
+cmd_probe() {
+    probe_toolchain
+    printf 'Host OS:         %s (sys prefix: %s)\n' "$HOST_OS" "$SYS_PREFIX"
+    printf 'Source Root:     %s\n' "$SRC_ROOT"
+    printf 'Install Prefix:  %s (bin: %s/bin)\n' "$INSTALL_PREFIX" "$INSTALL_PREFIX"
+    printf 'Compiler / Make: %s | %s | pkg-config: %s\n' \
+        "$BUILD_CC" "$BUILD_MAKE" "${BUILD_PKGCONF:-none (path fallback)}"
+    printf 'Core X11/Xft:    %s\n' "$( [ "$HAS_CORE_HEADERS" -eq 1 ] && printf OK || printf 'MISSING headers/libs' )"
+    printf 'Xinerama:        %s (%s)\n' \
+        "$( [ "$HAS_XINERAMA" -eq 1 ] && printf enabled || printf disabled )" \
+        "${XIN_LIBS:-none}"
+    printf 'Common INCS:     %s\n' "${COMMON_INCS:-<none>}"
+    printf 'dwm/dmenu LIBS:  %s\n' "${DWM_LIBS:-<none>}"
+    printf 'st LIBS:         %s\n' "${ST_LIBS:-<none>}"
+    printf 'tic (terminfo):  %s\n' "$(command -v tic 2>/dev/null || printf missing)"
+}
+
+cmd_status() {
+    printf 'Source Root:    %s\n' "$SRC_ROOT"
+    printf 'Install Prefix: %s/bin\n' "$INSTALL_PREFIX"
+    for _st_t in $DEFAULT_TOOLS; do
+        _st_src="$SRC_ROOT/$_st_t"
+        _st_inst="$INSTALL_PREFIX/bin/$_st_t"
+        _st_ver=""
+        if [ -r "$_st_src/config.mk" ]; then
+            _st_ver="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*//p' "$_st_src/config.mk" | head -n 1)"
+        fi
+        _st_path="$(command -v "$_st_t" 2>/dev/null || printf 'not in PATH')"
+        printf '  %-8s src=%-7s installed=%-3s path=%s\n' \
+            "$_st_t" \
+            "${_st_ver:-missing}" \
+            "$( [ -x "$_st_inst" ] && printf yes || printf no )" \
+            "$_st_path"
+    done
+}
+
+main() {
+    _m_cmd=""
+    _m_tools=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            install|build|clean|uninstall|probe|status)
+                if [ -z "$_m_cmd" ]; then
+                    _m_cmd="$1"
+                else
+                    _m_tools="${_m_tools:+$_m_tools }$1"
+                fi
+                shift
+                ;;
+            --prefix)
+                [ $# -ge 2 ] || die "--prefix requires a directory"
+                INSTALL_PREFIX="$2"
+                shift 2
+                ;;
+            --src)
+                [ $# -ge 2 ] || die "--src requires a directory"
+                SRC_ROOT="$2"
+                shift 2
+                ;;
+            --cc)
+                [ $# -ge 2 ] || die "--cc requires a compiler name or path"
+                OPT_CC="$2"
+                shift 2
+                ;;
+            --keep-build)    OPT_KEEP_BUILD=1; shift ;;
+            --no-xinerama)   OPT_NO_XINERAMA=1; shift ;;
+            --no-terminfo)   OPT_NO_TERMINFO=1; shift ;;
+            --sync-config)   OPT_SYNC_CONFIG=1; shift ;;
+            -h|--help)       usage; exit 0 ;;
+            -*)              die "unknown option: $1 (use --help)" ;;
+            *)
+                _m_tools="${_m_tools:+$_m_tools }$1"
+                shift
+                ;;
+        esac
+    done
+
+    [ -n "$_m_cmd" ] || _m_cmd="install"
+    [ -n "$_m_tools" ] || _m_tools="$DEFAULT_TOOLS"
+
+    case "$_m_cmd" in
+        probe)
+            cmd_probe
+            return 0
+            ;;
+        status)
+            cmd_status
+            return 0
+            ;;
+        uninstall)
+            for _t in $_m_tools; do
+                uninstall_tool "$_t"
+            done
+            return 0
+            ;;
+        clean)
+            BUILD_MAKE="$(detect_make)"
+            for _t in $_m_tools; do
+                clean_tool "$_t"
+            done
+            return 0
+            ;;
+        build)
+            probe_toolchain
+            for _t in $_m_tools; do
+                build_tool "$_t"
+            done
+            log "Build complete."
+            return 0
+            ;;
+        install)
+            probe_toolchain
+            for _t in $_m_tools; do
+                install_tool "$_t"
+            done
+            log "All suckless tools installed into $INSTALL_PREFIX/bin"
+            return 0
+            ;;
+    esac
+}
+
+main "$@"

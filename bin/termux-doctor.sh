@@ -29,6 +29,8 @@ SCRIPT_NAME="$(basename -- "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
 DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$SCRIPT_DIR/termux-dwm.sh}"
+X11_PREFS_BIN="${X11_PREFS_BIN:-$SCRIPT_DIR/termux-x11-prefs}"
+SUCKLESS_BIN="${SUCKLESS_BIN:-$SCRIPT_DIR/suckless}"
 SLSTATUS_BIN="${SLSTATUS_BIN:-$SCRIPT_DIR/termux-status}"
 CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
 ST_WRAPPER_BIN="${ST_WRAPPER_BIN:-$SCRIPT_DIR/st}"
@@ -590,8 +592,24 @@ check_binaries_and_packages() {
     # Managed scripts in ~/bin
     check_script_file "$DWM_SCRIPT_BIN" "termux-dwm.sh" 1
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
+    check_script_file "$X11_PREFS_BIN" "termux-x11-prefs" 1
+    check_script_file "$SUCKLESS_BIN" "suckless" 1
     check_script_file "$ST_WRAPPER_BIN" "st wrapper" 1
     check_script_file "$XDG_OPEN_BIN" "xdg-open wrapper" 1
+
+    # Verify local suckless tools (dwm, dmenu, st) built from ~/src/suckless into ~/.local/bin
+    _cbp_sl_miss=""
+    for _cbp_sl in dwm dmenu st; do
+        if [ ! -x "$HOME/.local/bin/$_cbp_sl" ]; then
+            _cbp_sl_miss="${_cbp_sl_miss:+$_cbp_sl_miss }$_cbp_sl"
+        fi
+    done
+    if [ -z "$_cbp_sl_miss" ]; then
+        report_pass "Local suckless binaries built in $HOME/.local/bin (dwm, dmenu, st)"
+    else
+        report_warn "Missing local suckless binary(ies) in $HOME/.local/bin: $_cbp_sl_miss" \
+            "Run: ~/bin/suckless install"
+    fi
 
     # Verify st wrapper actually wins in PATH
     _cbp_st="$(command -v st 2>/dev/null || true)"
@@ -664,7 +682,7 @@ check_binaries_and_packages() {
 
         _cbp_pkg_miss=""
         _cbp_pkg_summary=""
-        for _cbp_p in mesa vulkan-loader-generic termux-x11-nightly dwm virglrenderer-android; do
+        for _cbp_p in mesa vulkan-loader-generic termux-x11-nightly virglrenderer-android; do
             if is_pkg_installed "$_cbp_p"; then
                 _cbp_v="$(pkg_version "$_cbp_p")"
                 _cbp_pkg_summary="${_cbp_pkg_summary:+$_cbp_pkg_summary, }${_cbp_p}=${_cbp_v}"
@@ -1310,6 +1328,48 @@ check_configs_and_display() {
         else
             report_info "Could not read termux-x11-preference list (Termux:X11 app may not be initialized)"
         fi
+    fi
+
+    # Declarative Termux:X11 preference profiles & idempotent convergence check
+    _ccd_pdir="$DOC_XDG_CONFIG_HOME/termux-x11"
+    if [ -r "$_ccd_pdir/base.conf" ] && [ -d "$_ccd_pdir/profiles" ]; then
+        _ccd_pcount=0
+        for _ccd_pf in "$_ccd_pdir/profiles"/*.conf; do
+            [ -f "$_ccd_pf" ] && _ccd_pcount=$((_ccd_pcount + 1))
+        done
+        if [ "$_ccd_pcount" -gt 0 ]; then
+            report_pass "Termux:X11 declarative profiles present: $_ccd_pcount profile(s) in $_ccd_pdir/profiles"
+        else
+            report_warn "No Termux:X11 profile files found in $_ccd_pdir/profiles"
+        fi
+
+        if [ -x "$X11_PREFS_BIN" ] && command -v termux-x11-preference >/dev/null 2>&1; then
+            _ccd_prof="${DWM_X11_PROFILE:-}"
+            _ccd_pfile="$DOC_XDG_RUNTIME_DIR/dwm-x11-profile-${DISPLAY_NUM}"
+            if [ -z "$_ccd_prof" ] && [ -r "$_ccd_pfile" ]; then
+                _ccd_prof="$(read_pid_file "$_ccd_pfile")"
+            fi
+            [ -n "$_ccd_prof" ] || _ccd_prof="$("$X11_PREFS_BIN" default 2>/dev/null || printf 'desktop\n')"
+
+            _ccd_drc=0
+            _ccd_dout="$("$X11_PREFS_BIN" diff "$_ccd_prof" 2>/dev/null)" || _ccd_drc=$?
+            case "$_ccd_drc" in
+                0)
+                    report_pass "Termux:X11 preferences converged with profile '$_ccd_prof' (0 drift)"
+                    ;;
+                1)
+                    _ccd_dhead="$(printf '%s\n' "$_ccd_dout" | head -n 1)"
+                    report_warn "Termux:X11 preferences drifted from profile '$_ccd_prof' ($_ccd_dhead)" \
+                        "Reconcile idempotently with: termux-x11-prefs apply $_ccd_prof"
+                    ;;
+                *)
+                    report_info "Could not verify Termux:X11 preference convergence for profile '$_ccd_prof'"
+                    ;;
+            esac
+        fi
+    else
+        report_warn "Missing declarative Termux:X11 profiles directory: $_ccd_pdir" \
+            "Restore ~/.config/termux-x11/base.conf and profiles/*.conf"
     fi
 
     # ~/.Xresources

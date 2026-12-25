@@ -68,4 +68,9 @@ for f in "$HOME/bin"/*; do
 	chmod +x "$f"
 done
 
+if [ -x "$HOME/bin/suckless" ] && [ -d "$HOME/src/suckless" ]; then
+	log "suckless (dwm, dmenu, st)"
+	"$HOME/bin/suckless" install
+fi
+
 log "done"

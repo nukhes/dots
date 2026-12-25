@@ -22,6 +22,7 @@ SCRIPT_NAME="$(basename -- "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_NAME"
 GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
+X11_PREFS_BIN="${X11_PREFS_BIN:-$SCRIPT_DIR/termux-x11-prefs}"
 
 case ":$PATH:" in
     *":$HOME/bin:"*) ;;
@@ -88,7 +89,12 @@ if [ "$DWM_DARK_THEME" = "true" ]; then
 fi
 
 # Display fullscreen & native-resolution HiDPI scaling (resolved in resolve_display_scaling)
+DWM_FULLSCREEN_EXPLICIT=0
+if [ "${DWM_FULLSCREEN+set}" = "set" ]; then
+    DWM_FULLSCREEN_EXPLICIT=1
+fi
 DWM_FULLSCREEN="${DWM_FULLSCREEN:-true}"
+DWM_X11_PROFILE="${DWM_X11_PROFILE:-}"
 DWM_SCALE="${DWM_SCALE:-auto}"
 DWM_DPI="${DWM_DPI:-}"
 DWM_ST_FONT="${DWM_ST_FONT:-monospace:size=10:antialias=true:autohint=false}"
@@ -114,6 +120,7 @@ X11_PID_FILE="$XDG_RUNTIME_DIR/dwm-x11-${DISPLAY_NUM}.pid"
 LOGCAT_PID_FILE="$XDG_RUNTIME_DIR/dwm-logcat-${DISPLAY_NUM}.pid"
 VIRGL_PID_FILE="$XDG_RUNTIME_DIR/dwm-virgl-${DISPLAY_NUM}.pid"
 GPU_ENV_FILE="$XDG_RUNTIME_DIR/dwm-gpu-${DISPLAY_NUM}.env"
+X11_PROFILE_FILE="$XDG_RUNTIME_DIR/dwm-x11-profile-${DISPLAY_NUM}"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
 APP_LOG_FIFO="$XDG_RUNTIME_DIR/dwm-x11log-${DISPLAY_NUM}.fifo"
 VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
@@ -168,15 +175,19 @@ Start a managed POSIX X11 + D-Bus + PulseAudio + GPU stack + status bar + dwm
 session on Termux:X11.
 
 Options:
-  -b, --bg      Launch the managed session detached in the background
-  -k, --stop    Gracefully stop an active dwm / Termux:X11 session
-  -s, --status  Show current session, audio, and GPU stack status
-  -a, --audit   Run a live graphics stack audit against the active display
-  -h, --help    Show this help message
+  -b, --bg            Launch the managed session detached in the background
+  -p, --profile NAME  Apply Termux:X11 input profile (desktop, touch, touch-direct, kbd, stylus)
+      --apply-prefs   Idempotently apply the selected Termux:X11 profile without restarting dwm
+      --profiles      List available Termux:X11 input profiles
+  -k, --stop          Gracefully stop an active dwm / Termux:X11 session
+  -s, --status        Show current session, audio, preferences, and GPU stack status
+  -a, --audit         Run a live graphics stack audit against the active display
+  -h, --help          Show this help message
 
 Environment overrides:
   DWM_DISPLAY            X11 display number (default: 0)
-  DWM_FULLSCREEN         true | false for Termux:X11 immersive fullscreen (default: true)
+  DWM_X11_PROFILE        Termux:X11 preference profile (default: ~/.config/termux-x11/default-profile or desktop)
+  DWM_FULLSCREEN         true | false for Termux:X11 immersive fullscreen (overrides profile)
   DWM_SCALE              auto | scale factor e.g. 1.5, 1.75, 2 (default: auto)
   DWM_DPI                Explicit X11/Xft DPI override (e.g. 144, 168, 192; overrides DWM_SCALE)
   DWM_ST_FONT            Font spec for ~/bin/st wrapper (default: monospace:size=10:antialias=true:autohint=false)
@@ -190,6 +201,7 @@ Environment overrides:
   CHROMIUM_USER_FLAGS    Override automatic Chromium GPU/scale flags
   SLSTATUS_BIN           Status bar executable (default: \$HOME/bin/termux-status)
   CLIPBOARD_BIN          Clipboard bridge executable (default: \$HOME/bin/termux-clip)
+  X11_PREFS_BIN          Preference reconciler executable (default: \$HOME/bin/termux-x11-prefs)
   TERMUX_CLIP_SYNC_PRIMARY
                          1 | 0 to mirror X11 PRIMARY <-> CLIPBOARD (default: 1)
 EOF
@@ -684,7 +696,7 @@ stop_existing_session() {
         fi
     fi
 
-    rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$APP_LOG_FIFO" \
+    rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$X11_PROFILE_FILE" "$EVENT_FIFO" "$APP_LOG_FIFO" \
           "$VIRGL_SOCKET" "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
 }
 
@@ -753,7 +765,7 @@ cleanup() {
     # 5. Close FIFO FD and clean runtime files
     exec 3>&- 2>/dev/null || :
     rm -f "$SOCKET_FILE" "$LOCK_FILE" "$PID_FILE" "$PGID_FILE" \
-          "$X11_PID_FILE" "$LOGCAT_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" \
+          "$X11_PID_FILE" "$LOGCAT_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" "$X11_PROFILE_FILE" \
           "$EVENT_FIFO" "$APP_LOG_FIFO" "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
     log "Session stopped cleanly."
 }
@@ -892,10 +904,38 @@ show_status() {
         _ss_clip="not installed"
     fi
 
+    _ss_prof="$(resolve_x11_profile)"
+    _ss_prof_src="default"
+    if [ -n "$DWM_X11_PROFILE" ]; then
+        _ss_prof_src="override"
+    elif [ -r "$X11_PROFILE_FILE" ]; then
+        _ss_active_prof="$(read_pid_file "$X11_PROFILE_FILE")"
+        if [ -n "$_ss_active_prof" ]; then
+            _ss_prof="$_ss_active_prof"
+            _ss_prof_src="active session"
+        fi
+    fi
+
+    _ss_prefs_state="unknown"
+    if [ -x "$X11_PREFS_BIN" ] && command -v termux-x11-preference >/dev/null 2>&1; then
+        _ss_rc=0
+        if [ "$DWM_FULLSCREEN_EXPLICIT" -eq 1 ]; then
+            "$X11_PREFS_BIN" diff "$_ss_prof" --set "fullscreen=${DWM_FULLSCREEN}" --quiet >/dev/null 2>&1 || _ss_rc=$?
+        else
+            "$X11_PREFS_BIN" diff "$_ss_prof" --quiet >/dev/null 2>&1 || _ss_rc=$?
+        fi
+        case "$_ss_rc" in
+            0) _ss_prefs_state="converged" ;;
+            1) _ss_prefs_state="drifted (run 'termux-x11-prefs diff $_ss_prof')" ;;
+            *) _ss_prefs_state="unavailable" ;;
+        esac
+    fi
+
     resolve_display_scaling
 
     printf 'Session:    %s\n' "$_ss_sup"
     printf 'Display:    %s (%s)\n' "$DISPLAY" "$_ss_x11"
+    printf 'X11 Prefs:  profile=%s (%s, %s)\n' "$_ss_prof" "$_ss_prof_src" "$_ss_prefs_state"
     printf 'Scaling:    %sx (%s DPI, native framebuffer, fullscreen=%s, %s)\n' \
         "$DISPLAY_SCALE" "$X11_DPI" "$DWM_FULLSCREEN" "$DISPLAY_SCALE_REASON"
     printf 'Toolkits:   GDK_SCALE=%s GDK_DPI_SCALE=%s QT_SCALE_FACTOR=%s XCURSOR_SIZE=%s\n' \
@@ -922,11 +962,51 @@ run_audit() {
 }
 
 # ---------------------------------------------------------------------------
-# Termux:X11 preferences
+# Termux:X11 preferences (declarative & idempotent via ~/bin/termux-x11-prefs)
 # ---------------------------------------------------------------------------
+resolve_x11_profile() {
+    if [ -n "${DWM_X11_PROFILE:-}" ]; then
+        printf '%s\n' "$DWM_X11_PROFILE"
+        return 0
+    fi
+    if [ -x "$X11_PREFS_BIN" ]; then
+        "$X11_PREFS_BIN" default 2>/dev/null && return 0
+    fi
+    printf 'desktop\n'
+}
+
 configure_x11_preferences() {
+    _cxp_interactive="${1:-0}"
     [ "${DWM_SKIP_X11_PREFS:-0}" = "1" ] && return 0
     command -v termux-x11-preference >/dev/null 2>&1 || return 0
+
+    _cxp_prof="$(resolve_x11_profile)"
+
+    if [ -x "$X11_PREFS_BIN" ]; then
+        set -- apply "$_cxp_prof"
+        if [ "$DWM_FULLSCREEN_EXPLICIT" -eq 1 ]; then
+            set -- "$@" --set "fullscreen=${DWM_FULLSCREEN}"
+        fi
+        if _cxp_out="$("$X11_PREFS_BIN" "$@" 2>&1)"; then
+            if [ "$_cxp_interactive" -eq 1 ]; then
+                printf '%s\n' "$_cxp_out"
+            else
+                log "X11 preferences: $_cxp_out"
+            fi
+            if [ -d "$XDG_RUNTIME_DIR" ]; then
+                printf '%s\n' "$_cxp_prof" >"$X11_PROFILE_FILE" 2>/dev/null || :
+            fi
+            return 0
+        else
+            if [ "$_cxp_interactive" -eq 1 ]; then
+                printf '%s\n' "$_cxp_out" >&2
+                return 1
+            fi
+            log "Warning: X11 preferences apply failed: $_cxp_out"
+            return 1
+        fi
+    fi
+
     if ! termux-x11-preference \
         "displayResolutionMode:native" \
         "displayStretch:false" \
@@ -946,49 +1026,107 @@ configure_x11_preferences() {
 # ---------------------------------------------------------------------------
 main() {
     _m_keep_log=0
+    _m_action="run"
 
-    case "${1:-}" in
-        -h|--help)
-            usage
-            exit 0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -p|--profile)
+                [ $# -ge 2 ] || die "--profile requires a profile name"
+                DWM_X11_PROFILE="$2"
+                export DWM_X11_PROFILE
+                shift 2
+                ;;
+            --profiles)
+                _m_action="profiles"
+                shift
+                ;;
+            --apply-prefs)
+                _m_action="apply-prefs"
+                shift
+                ;;
+            -s|--status)
+                _m_action="status"
+                shift
+                ;;
+            -a|--audit)
+                _m_action="audit"
+                shift
+                ;;
+            -k|--stop)
+                _m_action="stop"
+                shift
+                ;;
+            -b|--bg)
+                _m_action="bg"
+                shift
+                ;;
+            --_bg)
+                _m_keep_log=1
+                _m_action="run"
+                shift
+                ;;
+            --_session)
+                _m_action="session"
+                shift
+                ;;
+            *)
+                die "unknown option: $1 (use --help)"
+                ;;
+        esac
+    done
+
+    case "$_m_action" in
+        profiles)
+            [ -x "$X11_PREFS_BIN" ] || die "'termux-x11-prefs' not found at $X11_PREFS_BIN"
+            exec "$X11_PREFS_BIN" profiles
             ;;
-        -s|--status)
+        apply-prefs)
+            configure_x11_preferences 1
+            exit $?
+            ;;
+        status)
             show_status
             exit 0
             ;;
-        -a|--audit)
+        audit)
             run_audit
             exit $?
             ;;
-        -k|--stop)
+        stop)
             stop_existing_session 1
             exit 0
             ;;
-        -b|--bg)
+        bg)
             command -v termux-x11 >/dev/null 2>&1 || die "'termux-x11' not found in PATH"
             command -v dwm >/dev/null 2>&1 || die "'dwm' not found in PATH"
+            if [ -n "$DWM_X11_PROFILE" ] && [ -x "$X11_PREFS_BIN" ]; then
+                "$X11_PREFS_BIN" show "$DWM_X11_PROFILE" >/dev/null || exit 1
+            fi
             mkdir -p "$LOG_DIR"
             : >"$LOG_FILE"
+            if [ "$DWM_FULLSCREEN_EXPLICIT" -eq 1 ]; then
+                export DWM_FULLSCREEN
+            fi
             nohup "$SCRIPT_PATH" --_bg >>"$LOG_FILE" 2>&1 </dev/null &
-            printf 'dwm session started in background (pid %s, log: %s)\n' "$!" "$LOG_FILE"
+            printf 'dwm session started in background (pid %s, profile: %s, log: %s)\n' \
+                "$!" "$(resolve_x11_profile)" "$LOG_FILE"
             exit 0
             ;;
-        --_bg)
-            _m_keep_log=1
-            ;;
-        --_session)
+        session)
             run_session_inner
             exit $?
-            ;;
-        "")
-            ;;
-        *)
-            die "unknown option: $1 (use --help)"
             ;;
     esac
 
     command -v termux-x11 >/dev/null 2>&1 || die "'termux-x11' not found in PATH"
     command -v dwm >/dev/null 2>&1 || die "'dwm' not found in PATH"
+    if [ -n "$DWM_X11_PROFILE" ] && [ -x "$X11_PREFS_BIN" ]; then
+        "$X11_PREFS_BIN" show "$DWM_X11_PROFILE" >/dev/null || exit 1
+    fi
 
     mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" \
              "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$LOG_DIR" "$SOCKET_DIR"
