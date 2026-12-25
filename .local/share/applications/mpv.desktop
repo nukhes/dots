@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=mpv Media Player
+Comment=Play movies and audio (Vulkan + PulseAudio)
+Exec=mpv --player-operation-mode=pseudo-gui -- %U
+Icon=mpv
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;TV;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/ogg;audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/x-wav;audio/mp4;audio/aac;audio/webm;audio/opus;

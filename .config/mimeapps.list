@@ -1,0 +1,95 @@
+[Default Applications]
+# Web & URLs
+x-scheme-handler/http=chromium.desktop
+x-scheme-handler/https=chromium.desktop
+x-scheme-handler/about=chromium.desktop
+x-scheme-handler/unknown=chromium.desktop
+text/html=chromium.desktop
+application/xhtml+xml=chromium.desktop
+
+# Documents (PDF & eBooks)
+application/pdf=org.pwmt.zathura-pdf-mupdf.desktop
+application/oxps=org.pwmt.zathura-pdf-mupdf.desktop
+application/epub+zip=org.pwmt.zathura-pdf-mupdf.desktop
+image/vnd.djvu=org.pwmt.zathura-pdf-mupdf.desktop
+
+# File Manager
+inode/directory=thunar.desktop
+
+# Images
+image/png=org.xfce.ristretto.desktop
+image/jpeg=org.xfce.ristretto.desktop
+image/gif=org.xfce.ristretto.desktop
+image/webp=org.xfce.ristretto.desktop
+image/bmp=org.xfce.ristretto.desktop
+image/tiff=org.xfce.ristretto.desktop
+image/svg+xml=org.xfce.ristretto.desktop
+image/avif=org.xfce.ristretto.desktop
+
+# Audio & Video
+video/mp4=mpv.desktop
+video/x-matroska=mpv.desktop
+video/webm=mpv.desktop
+video/x-msvideo=mpv.desktop
+video/quicktime=mpv.desktop
+video/mpeg=mpv.desktop
+video/ogg=mpv.desktop
+audio/mpeg=mpv.desktop
+audio/flac=mpv.desktop
+audio/ogg=mpv.desktop
+audio/wav=mpv.desktop
+audio/x-wav=mpv.desktop
+audio/mp4=mpv.desktop
+audio/aac=mpv.desktop
+audio/webm=mpv.desktop
+audio/opus=mpv.desktop
+
+# Archives (File Roller + thunar-archive-plugin)
+application/zip=org.gnome.FileRoller.desktop
+application/x-zip-compressed=org.gnome.FileRoller.desktop
+application/x-tar=org.gnome.FileRoller.desktop
+application/gzip=org.gnome.FileRoller.desktop
+application/x-gzip=org.gnome.FileRoller.desktop
+application/x-compressed-tar=org.gnome.FileRoller.desktop
+application/x-bzip=org.gnome.FileRoller.desktop
+application/x-bzip2=org.gnome.FileRoller.desktop
+application/x-bzip-compressed-tar=org.gnome.FileRoller.desktop
+application/x-xz=org.gnome.FileRoller.desktop
+application/x-xz-compressed-tar=org.gnome.FileRoller.desktop
+application/zstd=org.gnome.FileRoller.desktop
+application/x-zstd-compressed-tar=org.gnome.FileRoller.desktop
+application/x-7z-compressed=org.gnome.FileRoller.desktop
+application/x-7z-compressed-tar=org.gnome.FileRoller.desktop
+application/vnd.rar=org.gnome.FileRoller.desktop
+application/x-rar=org.gnome.FileRoller.desktop
+application/x-rar-compressed=org.gnome.FileRoller.desktop
+application/x-deb=org.gnome.FileRoller.desktop
+application/vnd.debian.binary-package=org.gnome.FileRoller.desktop
+application/java-archive=org.gnome.FileRoller.desktop
+
+# Text & Source Code (Neovim inside st)
+text/plain=st-nvim.desktop
+text/markdown=st-nvim.desktop
+text/x-markdown=st-nvim.desktop
+text/x-shellscript=st-nvim.desktop
+application/x-shellscript=st-nvim.desktop
+application/json=st-nvim.desktop
+application/xml=st-nvim.desktop
+text/xml=st-nvim.desktop
+application/x-yaml=st-nvim.desktop
+text/x-python=st-nvim.desktop
+text/x-csrc=st-nvim.desktop
+text/x-c++src=st-nvim.desktop
+text/x-chdr=st-nvim.desktop
+text/x-makefile=st-nvim.desktop
+text/x-tex=st-nvim.desktop
+text/csv=st-nvim.desktop
+text/x-log=st-nvim.desktop
+application/toml=st-nvim.desktop
+application/javascript=st-nvim.desktop
+
+[Added Associations]
+application/pdf=org.pwmt.zathura-pdf-mupdf.desktop;chromium.desktop;
+text/html=chromium.desktop;st-nvim.desktop;
+image/png=org.xfce.ristretto.desktop;chromium.desktop;
+image/jpeg=org.xfce.ristretto.desktop;chromium.desktop;

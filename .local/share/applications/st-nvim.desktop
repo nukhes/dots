@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Neovim (st)
+Comment=Edit text files in Neovim inside st
+Exec=st -e nvim %F
+Icon=nvim
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;text/x-markdown;text/x-csrc;text/x-c++src;text/x-chdr;text/x-c++hdr;text/x-python;text/x-shellscript;text/x-makefile;text/x-tex;text/x-log;text/csv;text/xml;application/json;application/x-shellscript;application/x-yaml;application/toml;application/xml;application/javascript;

@@ -1,0 +1,221 @@
+#!/bin/sh
+# xdg-open: Context-aware POSIX URL & file opener for Termux + dwm (X11).
+#
+# - Inside an active X11 session (DISPLAY set & X11 socket reachable):
+#   dispatches URLs and files via XDG MIME / GLib GIO (mimeapps.list +
+#   ~/.local/share/applications), automatically hydrating GPU/HiDPI env if
+#   called from an external Termux shell.
+# - Outside X11 (or with --android / XDG_OPEN_ANDROID=1):
+#   falls back cleanly to Termux's native `termux-open` (Android intents).
+
+set -u
+
+if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+    SYS_PREFIX="$PREFIX"
+elif [ -d /data/data/com.termux/files/usr ]; then
+    SYS_PREFIX="/data/data/com.termux/files/usr"
+else
+    SYS_PREFIX="/usr"
+fi
+
+SCRIPT_NAME="$(basename -- "$0")"
+DOC_TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
+DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR}"
+
+# Ensure XDG_DATA_DIRS includes $SYS_PREFIX/share so gio & xdg-mime find all
+# desktop entries and the shared-mime-info database.
+case ":${XDG_DATA_DIRS:-}:" in
+    *":${SYS_PREFIX}/share:"*) ;;
+    "::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
+    *)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
+esac
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME [OPTIONS] <file-or-url>
+
+Open files or URLs in the active X11/dwm desktop session (via XDG MIME / GIO),
+or fall back to Android intents (termux-open) when outside X11.
+
+Options:
+  --x11           Force X11/XDG dispatch
+  --android       Force Android intent dispatch (termux-open)
+  --resolve       Print resolved MIME type and default desktop handler without opening
+  -h, --help      Show this help message
+EOF
+}
+
+x11_is_active() {
+    [ -n "${DISPLAY:-}" ] || return 1
+    _xia_num="${DISPLAY#*:}"
+    _xia_num="${_xia_num%%.*}"
+    case "$_xia_num" in
+        *[!0-9]*|"") return 1 ;;
+    esac
+    [ -S "$DOC_TMPDIR/.X11-unix/X${_xia_num}" ]
+}
+
+hydrate_session_env() {
+    [ -n "${DISPLAY:-}" ] || return 0
+    _hse_num="${DISPLAY#*:}"
+    _hse_num="${_hse_num%%.*}"
+    _hse_env="$DOC_XDG_RUNTIME_DIR/dwm-gpu-${_hse_num}.env"
+    if [ -z "${GPU_STACK_BACKEND:-}" ] && [ -r "$_hse_env" ]; then
+        # shellcheck disable=SC1090
+        . "$_hse_env"
+    fi
+}
+
+detect_mime() {
+    _dm_target="$1"
+    case "$_dm_target" in
+        http://*|https://*)
+            printf 'x-scheme-handler/https\n'
+            return 0
+            ;;
+        mailto:*)
+            printf 'x-scheme-handler/mailto\n'
+            return 0
+            ;;
+        ftp://*)
+            printf 'x-scheme-handler/ftp\n'
+            return 0
+            ;;
+        [a-zA-Z][a-zA-Z0-9+.-]*://*)
+            _dm_scheme="${_dm_target%%://*}"
+            if [ "$_dm_scheme" != "file" ]; then
+                printf 'x-scheme-handler/%s\n' "$(printf '%s' "$_dm_scheme" | tr '[:upper:]' '[:lower:]')"
+                return 0
+            fi
+            _dm_target="${_dm_target#file://}"
+            ;;
+    esac
+
+    if [ -d "$_dm_target" ]; then
+        printf 'inode/directory\n'
+        return 0
+    fi
+    if command -v gio >/dev/null 2>&1 && [ -e "$_dm_target" ]; then
+        _dm_m="$(gio info -a standard::content-type "$_dm_target" 2>/dev/null | sed -n 's/^[[:space:]]*standard::content-type:[[:space:]]*//p' | head -n 1)"
+        if [ -n "$_dm_m" ]; then
+            printf '%s\n' "$_dm_m"
+            return 0
+        fi
+    fi
+    if command -v xdg-mime >/dev/null 2>&1 && [ -e "$_dm_target" ]; then
+        _dm_m="$(xdg-mime query filetype "$_dm_target" 2>/dev/null || true)"
+        if [ -n "$_dm_m" ]; then
+            printf '%s\n' "$_dm_m"
+            return 0
+        fi
+    fi
+    if command -v file >/dev/null 2>&1 && [ -e "$_dm_target" ]; then
+        file --brief --mime-type "$_dm_target" 2>/dev/null || printf 'application/octet-stream\n'
+        return 0
+    fi
+    printf 'application/octet-stream\n'
+}
+
+resolve_handler() {
+    _rh_mime="$1"
+    _rh_h=""
+    if command -v gio >/dev/null 2>&1; then
+        _rh_h="$(gio mime "$_rh_mime" 2>/dev/null | sed -n 's/^Default application for.*:[[:space:]]*//p' | head -n 1)"
+    fi
+    if [ -z "$_rh_h" ] && command -v xdg-mime >/dev/null 2>&1; then
+        _rh_h="$(xdg-mime query default "$_rh_mime" 2>/dev/null || true)"
+    fi
+    printf '%s\n' "${_rh_h:-none}"
+}
+
+open_android() {
+    if command -v termux-open >/dev/null 2>&1; then
+        exec termux-open "$@"
+    fi
+    printf '%s: termux-open not found\n' "$SCRIPT_NAME" >&2
+    exit 1
+}
+
+open_x11() {
+    _ox_target="$1"
+    hydrate_session_env
+
+    if command -v gio >/dev/null 2>&1; then
+        if gio open "$_ox_target" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    # Graceful fallbacks if GIO couldn't launch a handler
+    case "$_ox_target" in
+        http://*|https://*|about:*|chrome:*)
+            _ox_br="${BROWSER:-chromium-browser}"
+            if command -v "$_ox_br" >/dev/null 2>&1; then
+                nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
+                return 0
+            fi
+            ;;
+    esac
+
+    if [ -d "$_ox_target" ] && command -v thunar >/dev/null 2>&1; then
+        nohup thunar "$_ox_target" >/dev/null 2>&1 </dev/null &
+        return 0
+    fi
+
+    if [ -x "$SYS_PREFIX/bin/xdg-open" ] && [ ! -L "$SYS_PREFIX/bin/xdg-open" ]; then
+        exec "$SYS_PREFIX/bin/xdg-open" "$_ox_target"
+    fi
+
+    printf '%s: no X11 handler found for %s\n' "$SCRIPT_NAME" "$_ox_target" >&2
+    return 1
+}
+
+main() {
+    _m_mode="auto"
+    _m_resolve=0
+
+    [ "${XDG_OPEN_ANDROID:-0}" = "1" ] && _m_mode="android"
+    [ "${XDG_OPEN_X11:-0}" = "1" ] && _m_mode="x11"
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --android) _m_mode="android"; shift ;;
+            --x11)     _m_mode="x11"; shift ;;
+            --resolve) _m_resolve=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            --)        shift; break ;;
+            -*)        printf '%s: unknown option: %s\n' "$SCRIPT_NAME" "$1" >&2; exit 2 ;;
+            *)         break ;;
+        esac
+    done
+
+    if [ $# -lt 1 ]; then
+        usage >&2
+        exit 2
+    fi
+
+    _m_target="$1"
+
+    if [ "$_m_mode" = "auto" ]; then
+        if x11_is_active; then
+            _m_mode="x11"
+        else
+            _m_mode="android"
+        fi
+    fi
+
+    if [ "$_m_resolve" -eq 1 ]; then
+        _m_mime="$(detect_mime "$_m_target")"
+        _m_handler="$(resolve_handler "$_m_mime")"
+        printf 'MODE=%s\nMIME=%s\nHANDLER=%s\n' "$_m_mode" "$_m_mime" "$_m_handler"
+        exit 0
+    fi
+
+    if [ "$_m_mode" = "x11" ]; then
+        open_x11 "$_m_target"
+    else
+        open_android "$@"
+    fi
+}
+
+main "$@"
