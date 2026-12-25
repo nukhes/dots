@@ -3,9 +3,14 @@ pkg upgrade -y
 pkg install <PACKAGES> -y
 dwm
 chromium
-virglrenderer-mesa-zink
-vulkan-loader-android
+mesa
+vulkan-loader-generic
+pipetto-crypto-vulkan-icd-wrapper
 mesa-vulkan-icd-freedreno
+virglrenderer-android
+vulkan-tools
+mesa-demos
+xorg-xdpyinfo
 texlive-installer
 termux-x11-nightly
 zathura

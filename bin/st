@@ -1,0 +1,70 @@
+#!/bin/sh
+# st: POSIX DPI-aware wrapper for suckless simple terminal (st).
+# Stock Termux st hardcodes "Liberation Mono:pixelsize=12", which ignores
+# Xft.dpi and appears microscopic on HiDPI displays. Passing a point-based
+# font (-f "monospace:size=10...") lets Xft/Fontconfig render crisp glyphs
+# natively at the active X11/Xft DPI.
+
+set -eu
+
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REAL_ST=""
+
+_old_ifs="$IFS"
+IFS=:
+for _dir in $PATH; do
+    [ -n "$_dir" ] || _dir="."
+    [ "$_dir" = "$SELF_DIR" ] && continue
+    if [ -x "$_dir/st" ] && [ ! -d "$_dir/st" ]; then
+        REAL_ST="$_dir/st"
+        break
+    fi
+done
+IFS="$_old_ifs"
+
+if [ -z "$REAL_ST" ]; then
+    for _cand in "${PREFIX:-/data/data/com.termux/files/usr}/bin/st" /usr/bin/st /usr/local/bin/st; do
+        if [ -x "$_cand" ] && [ "$_cand" != "$SELF_DIR/st" ]; then
+            REAL_ST="$_cand"
+            break
+        fi
+    done
+fi
+
+if [ -z "$REAL_ST" ]; then
+    printf 'st: real st binary not found in PATH\n' >&2
+    exit 127
+fi
+
+# Respect explicit caller -f / -h / -v flags (stop scanning at -e or --)
+_has_font=0
+_skip_next=0
+for _arg in "$@"; do
+    if [ "$_skip_next" -eq 1 ]; then
+        _skip_next=0
+        continue
+    fi
+    case "$_arg" in
+        -e|--)
+            break
+            ;;
+        -h|-v)
+            _has_font=1
+            break
+            ;;
+        -f|-f*)
+            _has_font=1
+            break
+            ;;
+        -c|-g|-n|-o|-T|-t|-w|-l)
+            _skip_next=1
+            ;;
+    esac
+done
+
+if [ "$_has_font" -eq 1 ]; then
+    exec "$REAL_ST" "$@"
+fi
+
+ST_FONT="${DWM_ST_FONT:-monospace:size=10:antialias=true:autohint=false}"
+exec "$REAL_ST" -f "$ST_FONT" "$@"

@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -46,6 +50,13 @@ class X11RootStatus:
         self._lib.XFlush.restype = ctypes.c_int
         self._lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
         self._lib.XCloseDisplay.restype = ctypes.c_int
+
+        # Exit cleanly without noisy stderr when the X server shuts down.
+        io_err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+        self._io_err_handler = io_err_cb_type(lambda _dpy: os._exit(0))
+        self._lib.XSetIOErrorHandler.argtypes = [io_err_cb_type]
+        self._lib.XSetIOErrorHandler.restype = ctypes.c_void_p
+        self._lib.XSetIOErrorHandler(self._io_err_handler)
 
         disp_bytes = display.encode("utf-8") if display else None
         self._dpy = None
@@ -118,18 +129,42 @@ class SystemMetrics:
         self._prev_net: tuple[str, int, int, float] | None = None
         self._thermal_path = self._detect_thermal_zone()
         self._battery_dir = self._detect_battery_dir()
+        self._net_readable = self._can_read(Path("/proc/net/dev"))
+        self._api_battery_bin = (
+            shutil.which("termux-battery-status") if self._battery_dir is None else None
+        )
+        self._api_battery_lock = threading.Lock()
+        self._api_battery_val: str | None = None
+        self._api_battery_last_poll: float = 0.0
+        self._api_battery_polling = False
+        self._api_battery_disabled = self._api_battery_bin is None
+
+    @staticmethod
+    def _can_read(path: Path) -> bool:
+        try:
+            with path.open("r", encoding="utf-8"):
+                return True
+        except OSError:
+            return False
 
     @staticmethod
     def _detect_thermal_zone() -> Path | None:
         base = Path("/sys/class/thermal")
-        if not base.is_dir():
+        try:
+            if not base.is_dir():
+                return None
+            candidates = sorted(base.glob("thermal_zone*"))
+        except OSError:
             return None
 
         preferred = ("big", "cpu", "soc", "x86_pkg_temp", "k10temp", "coretemp", "little")
         zones: list[tuple[int, Path]] = []
-        for zone in sorted(base.glob("thermal_zone*")):
+        for zone in candidates:
             temp_file = zone / "temp"
-            if not temp_file.is_file():
+            try:
+                if not temp_file.is_file():
+                    continue
+            except OSError:
                 continue
             ztype = (_read_text(zone / "type") or "").lower()
             rank = len(preferred)
@@ -147,15 +182,31 @@ class SystemMetrics:
     @staticmethod
     def _detect_battery_dir() -> Path | None:
         base = Path("/sys/class/power_supply")
-        if not base.is_dir():
+        try:
+            if not base.is_dir():
+                return None
+        except OSError:
             return None
+
         for name in ("battery", "BAT0", "BAT1"):
             candidate = base / name
-            if (candidate / "capacity").is_file():
-                return candidate
-        for candidate in sorted(base.iterdir()):
-            if (candidate / "capacity").is_file():
-                return candidate
+            try:
+                if (candidate / "capacity").is_file():
+                    return candidate
+            except OSError:
+                continue
+
+        try:
+            entries = sorted(base.iterdir())
+        except OSError:
+            return None
+
+        for candidate in entries:
+            try:
+                if (candidate / "capacity").is_file():
+                    return candidate
+            except OSError:
+                continue
         return None
 
     def _sample_cpu(self) -> tuple[int, int] | None:
@@ -287,6 +338,8 @@ class SystemMetrics:
         return iface, rx, tx
 
     def net_speed(self) -> str | None:
+        if not self._net_readable:
+            return None
         cur = self._read_net_counters()
         if cur is None:
             return "NET off"
@@ -305,20 +358,73 @@ class SystemMetrics:
         tx_rate = max(0.0, (tx - prev_tx) / dt)
         return f"NET {_fmt_rate(rx_rate)}/{_fmt_rate(tx_rate)}"
 
+    def _poll_termux_battery_async(self) -> None:
+        assert self._api_battery_bin is not None
+        val: str | None = None
+        failed = False
+        try:
+            proc = subprocess.run(
+                [self._api_battery_bin],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                pct = data.get("percentage")
+                if pct is not None:
+                    status = str(data.get("status", "")).lower()
+                    if status == "charging":
+                        suffix = "+"
+                    elif status == "discharging":
+                        suffix = "-"
+                    else:
+                        suffix = ""
+                    val = f"BAT {pct}%{suffix}"
+                else:
+                    failed = True
+            else:
+                failed = True
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            failed = True
+
+        with self._api_battery_lock:
+            self._api_battery_polling = False
+            self._api_battery_last_poll = time.monotonic()
+            if failed:
+                self._api_battery_disabled = True
+                self._api_battery_val = None
+            else:
+                self._api_battery_val = val
+
     def battery(self) -> str | None:
-        if not self._battery_dir:
-            return None
-        cap = _read_text(self._battery_dir / "capacity")
-        if not cap:
-            return None
-        status = (_read_text(self._battery_dir / "status") or "").lower()
-        if status == "charging":
-            suffix = "+"
-        elif status == "discharging":
-            suffix = "-"
-        else:
-            suffix = ""
-        return f"BAT {cap}%{suffix}"
+        if self._battery_dir:
+            cap = _read_text(self._battery_dir / "capacity")
+            if not cap:
+                return None
+            status = (_read_text(self._battery_dir / "status") or "").lower()
+            if status == "charging":
+                suffix = "+"
+            elif status == "discharging":
+                suffix = "-"
+            else:
+                suffix = ""
+            return f"BAT {cap}%{suffix}"
+
+        with self._api_battery_lock:
+            if self._api_battery_disabled:
+                return None
+            now = time.monotonic()
+            if not self._api_battery_polling and (
+                self._api_battery_last_poll == 0.0 or (now - self._api_battery_last_poll) >= 30.0
+            ):
+                self._api_battery_polling = True
+                threading.Thread(
+                    target=self._poll_termux_battery_async,
+                    daemon=True,
+                ).start()
+            return self._api_battery_val
 
     def disk_free(self, path: str = "~") -> str | None:
         try:
@@ -340,10 +446,11 @@ class SystemMetrics:
 
 
 def build_status(metrics: SystemMetrics) -> str:
-    # Reorder or add optional collectors (metrics.disk_free, metrics.load_avg) here.
+    # Reorder or add optional collectors (metrics.load_avg) here.
     collectors: list[Callable[[], str | None]] = [
         metrics.cpu_perc,
         metrics.ram_usage,
+        metrics.disk_free,
         metrics.cpu_temp,
         metrics.net_speed,
         metrics.battery,
