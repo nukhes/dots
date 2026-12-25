@@ -25,7 +25,7 @@ Coletado diretamente no dispositivo (sem suposições):
 
 ## 2. Análise Forense do Relatório Original (`about://gpu`)
 
-O relatório inicial em [`~/Downloads/about-gpu-2026-12-25T15-36-58-143Z.txt`](Downloads/about-gpu-2026-12-25T15-36-58-143Z.txt) e o log em [`~/.local/state/dwm/session.log`](.local/state/dwm/session.log) apresentavam **todas** as features gráficas do Chromium desabilitadas (`Software only` / `Disabled`). A cadeia causal foi composta por 4 falhas acumuladas:
+O relatório inicial em [`~/docs/about-gpu-2026-12-25T15-36-58-143Z.txt`](./initial/about-gpu-2026-12-25T15-36-58-143Z.txt) e o log em [`~/.local/state/dwm/session.log`](./initial/session.log) apresentavam **todas** as features gráficas do Chromium desabilitadas (`Software only` / `Disabled`). A cadeia causal foi composta por 4 falhas acumuladas:
 
 1. **Ausência de ICD Vulkan de hardware e de ponte VirGL instalada**:
    - Apenas `mesa-vulkan-icd-swrast` (`lvp_icd.aarch64.json`, Lavapipe em CPU) existia em `$PREFIX/share/vulkan/icd.d`.
