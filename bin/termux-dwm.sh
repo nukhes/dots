@@ -43,11 +43,22 @@ export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 export XDG_SESSION_TYPE="x11"
 export XDG_CURRENT_DESKTOP="dwm"
 export DESKTOP_SESSION="dwm"
+case ":${XDG_DATA_DIRS:-}:" in
+    *":${SYS_PREFIX}/share:"*) ;;
+    "::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
+    *)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
+esac
+
+export BROWSER="${BROWSER:-chromium-browser}"
+export TERMINAL="${TERMINAL:-st}"
+export EDITOR="${EDITOR:-nvim}"
+export VISUAL="${VISUAL:-nvim}"
 
 export LANG="${LANG:-en_US.UTF-8}"
 export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
 
-# Toolkit & tiling WM compatibility
+# Global dark theme & toolkit/tiling WM compatibility
+DWM_DARK_THEME="${DWM_DARK_THEME:-true}"
 export GDK_BACKEND="x11"
 export QT_QPA_PLATFORM="xcb"
 export SDL_VIDEODRIVER="x11"
@@ -55,6 +66,11 @@ export CLUTTER_BACKEND="x11"
 export MOZ_ENABLE_WAYLAND="0"
 export _JAVA_AWT_WM_NONREPARENTING="1"
 export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
+if [ "$DWM_DARK_THEME" = "true" ]; then
+    export GTK_THEME="${GTK_THEME:-Adwaita-dark}"
+    export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
+    export COLORFGBG="${COLORFGBG:-15;0}"
+fi
 
 # Display fullscreen & native-resolution HiDPI scaling (resolved in resolve_display_scaling)
 DWM_FULLSCREEN="${DWM_FULLSCREEN:-true}"
@@ -83,6 +99,8 @@ GPU_ENV_FILE="$XDG_RUNTIME_DIR/dwm-gpu-${DISPLAY_NUM}.env"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
 VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
 SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/bin/termux-status}"
+CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME/bin/termux-clip}"
+CLIP_SOCKET="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
 
 # Runtime state (supervisor process)
 X11_WATCHER_PID=""
@@ -131,6 +149,9 @@ Environment overrides:
   DWM_SKIP_X11_PREFS     Set to 1 to skip applying termux-x11 preferences
   CHROMIUM_USER_FLAGS    Override automatic Chromium GPU/scale flags
   SLSTATUS_BIN           Status bar executable (default: \$HOME/bin/termux-status)
+  CLIPBOARD_BIN          Clipboard bridge executable (default: \$HOME/bin/termux-clip)
+  TERMUX_CLIP_SYNC_PRIMARY
+                         1 | 0 to mirror X11 PRIMARY <-> CLIPBOARD (default: 1)
 EOF
 }
 
@@ -382,6 +403,17 @@ apply_gpu_env() {
         esac
     fi
 
+    # Append global dark color scheme preference to Chromium unless explicitly disabled
+    if [ "${DWM_DARK_THEME:-true}" = "true" ]; then
+        case " ${CHROMIUM_USER_FLAGS:-} " in
+            *" --force-dark-mode "*) ;;
+            *)
+                CHROMIUM_USER_FLAGS="${CHROMIUM_USER_FLAGS:+$CHROMIUM_USER_FLAGS }--force-dark-mode"
+                export CHROMIUM_USER_FLAGS
+                ;;
+        esac
+    fi
+
     # Persist auditable runtime environment snapshot for external shells / --audit
     umask 077
     {
@@ -606,7 +638,7 @@ stop_existing_session() {
         fi
     fi
 
-    rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$VIRGL_SOCKET"
+    rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$VIRGL_SOCKET" "$CLIP_SOCKET"
 }
 
 on_signal() {
@@ -662,7 +694,7 @@ cleanup() {
     # 5. Close FIFO FD and clean runtime files
     exec 3>&- 2>/dev/null || :
     rm -f "$SOCKET_FILE" "$LOCK_FILE" "$PID_FILE" "$PGID_FILE" \
-          "$X11_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO"
+          "$X11_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$CLIP_SOCKET"
     log "Session stopped cleanly."
 }
 
@@ -671,6 +703,7 @@ cleanup() {
 # ---------------------------------------------------------------------------
 run_session_inner() {
     INNER_SLSTATUS_PID=""
+    INNER_CLIP_PID=""
     INNER_DWM_PID=""
     INNER_CLEANED=0
 
@@ -686,6 +719,10 @@ run_session_inner() {
         if [ -n "$INNER_SLSTATUS_PID" ] && kill -0 "$INNER_SLSTATUS_PID" 2>/dev/null; then
             terminate_pid "$INNER_SLSTATUS_PID" 10
         fi
+        if [ -n "$INNER_CLIP_PID" ] && kill -0 "$INNER_CLIP_PID" 2>/dev/null; then
+            terminate_pid "$INNER_CLIP_PID" 10
+        fi
+        rm -f "$CLIP_SOCKET"
     }
 
     trap 'inner_cleanup; exit 0' INT TERM HUP
@@ -700,6 +737,12 @@ run_session_inner() {
         resolve_display_scaling
     fi
     load_xresources
+
+    if [ -x "$CLIPBOARD_BIN" ]; then
+        log "Starting clipboard bridge ($CLIPBOARD_BIN daemon --display $DISPLAY)..."
+        "$CLIPBOARD_BIN" daemon --display "$DISPLAY" >>"$LOG_FILE" 2>&1 </dev/null &
+        INNER_CLIP_PID=$!
+    fi
 
     if [ -x "$SLSTATUS_BIN" ]; then
         log "Starting status bar ($SLSTATUS_BIN)..."
@@ -769,6 +812,13 @@ show_status() {
         fi
     fi
 
+    _ss_clip="inactive"
+    if [ -S "$CLIP_SOCKET" ]; then
+        _ss_clip="active ($CLIP_SOCKET)"
+    elif [ ! -x "$CLIPBOARD_BIN" ]; then
+        _ss_clip="not installed"
+    fi
+
     resolve_display_scaling
 
     printf 'Session:    %s\n' "$_ss_sup"
@@ -778,6 +828,7 @@ show_status() {
     printf 'Toolkits:   GDK_SCALE=%s GDK_DPI_SCALE=%s QT_SCALE_FACTOR=%s XCURSOR_SIZE=%s\n' \
         "$GDK_SCALE" "$GDK_DPI_SCALE" "$QT_SCALE_FACTOR" "$XCURSOR_SIZE"
     printf 'VirGL:      %s\n' "$_ss_virgl"
+    printf 'Clipboard:  %s\n' "$_ss_clip"
     printf 'Audio:      %s\n' "$_ss_audio"
     printf 'Log file:   %s\n' "$LOG_FILE"
     if [ -x "$GPU_STACK_BIN" ]; then
@@ -808,6 +859,7 @@ configure_x11_preferences() {
         "displayStretch:false" \
         "fullscreen:${DWM_FULLSCREEN}" \
         "hideCutout:true" \
+        "clipboardEnable:true" \
         "showAdditionalKbd:false" \
         "additionalKbdVisible:false" \
         "enableAccessibilityServiceAutomatically:false" \
