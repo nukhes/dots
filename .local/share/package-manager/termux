@@ -34,4 +34,23 @@ yazi
 file
 zsh
 eza
-
+# File manager (Thunar), archives, thumbnails, MIME handlers & viewers
+thunar
+thunar-archive-plugin
+file-roller
+tumbler
+gvfs
+xdg-utils
+shared-mime-info
+desktop-file-utils
+unzip
+zip
+7zip
+unrar
+libarchive
+ristretto
+mpv
+# Global dark theme & HiDPI vector icons
+gnome-themes-extra
+papirus-icon-theme
+adwaita-icon-theme

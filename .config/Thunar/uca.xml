@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+<action>
+	<icon>utilities-terminal</icon>
+	<name>Open Terminal Here</name>
+	<submenu></submenu>
+	<unique-id>1798218853953821-1</unique-id>
+	<command>st -e sh -c 'cd "$1" &amp;&amp; exec "${SHELL:-bash}"' sh %f</command>
+	<description>Open st terminal in the selected directory</description>
+	<range></range>
+	<patterns>*</patterns>
+	<directories/>
+</action>
+<action>
+	<icon>nvim</icon>
+	<name>Open in Neovim</name>
+	<submenu></submenu>
+	<unique-id>1798218853953821-2</unique-id>
+	<command>st -e nvim %F</command>
+	<description>Edit selected file(s) in Neovim inside st</description>
+	<range></range>
+	<patterns>*</patterns>
+	<other-files/>
+	<text-files/>
+</action>
+<action>
+	<icon>edit-copy</icon>
+	<name>Copy Path</name>
+	<submenu></submenu>
+	<unique-id>1798218853953821-3</unique-id>
+	<command>sh -c 'printf "%s" "$1" | "$HOME/bin/termux-clip" copy' sh %f</command>
+	<description>Copy full file or directory path to the system clipboard</description>
+	<range>1</range>
+	<patterns>*</patterns>
+	<directories/>
+	<audio-files/>
+	<image-files/>
+	<other-files/>
+	<text-files/>
+	<video-files/>
+</action>
+</actions>
