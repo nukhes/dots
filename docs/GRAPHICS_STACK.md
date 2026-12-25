@@ -1,6 +1,6 @@
 # Arquitetura Gráfica POSIX para Termux:X11 + dwm (Samsung SM-X400 / Mali-G68)
 
-Documentação técnica auditável das decisões arquiteturais, diagnóstico empírico, benchmarks, workarounds validados e limites reais de hardware/OS da stack gráfica implementada em [`~/bin/gpu-stack`](bin/gpu-stack) e [`~/bin/termux-dwm.sh`](bin/termux-dwm.sh).
+Documentação técnica auditável das decisões arquiteturais, diagnóstico empírico, benchmarks, workarounds validados e limites reais de hardware/OS da stack gráfica implementada em [`~/bin/gpu-stack`](../bin/gpu-stack) e [`~/bin/termux-dwm.sh`](../bin/termux-dwm.sh).
 
 ---
 
