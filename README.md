@@ -44,7 +44,7 @@ This section documents how the dotfiles, scripts, runtime invariants, and deskto
 
 | Area | Files | Purpose |
 | --- | --- | --- |
-| **Shell & CLI** | `.profile`, `.bashrc`, `.zshrc`, `.aliases` | Prepend `$HOME/.local/bin` and `$HOME/bin` ahead of `$PREFIX/bin`, export `XDG_RUNTIME_DIR`, load aliases (`config`, `ll`, `gs`, `upd`). |
+| **Shell & CLI** | `.profile`, `.bashrc`, `.zshrc`, `.aliases` | Prepend `$HOME/.local/bin` and `$HOME/bin` ahead of `$PREFIX/bin`, export & create `XDG_RUNTIME_DIR` (`0700`), load aliases (`config`, `ll`, `gs`) and distro-agnostic `upd()` (`pkg`/`apk`/`apt-get`/`pacman`/`dnf`/`xbps-install`). |
 | **Dev Tools** | `.gitconfig`, `.tmux.conf`, `.config/nvim/init.lua`, `.gemini/config/config.json` | Git workflow (`nvim` editor, rebase pull, `zdiff3`, `histogram` diff, `rerere`, aliases); tmux (`Ctrl-a` prefix, `\|`/`-` splits, mouse, OSC 52 + `termux-clip` copy hooks); Neovim (dark, `termguicolors`, 4-space indent, `termux-clip` `unnamedplus` clipboard); Gemini CLI config (`swarm` plugin enabled). |
 | **Termux App** | `.termux/termux.properties` | Enables `allow-external-apps = true`, sets default working dir, hides extra keys (`extra-keys = []`). |
 | **Bootstrap & Packages** | `bin/bootstrap.sh`, `.local/share/package-manager/{termux,alpine}`, `bin/termux-steroids.sh` | Cross-distro package installer + SSH key & `agy` CLI bootstrap; optional root-only (`tsu`) Android performance tuning script. |
@@ -67,9 +67,9 @@ This section documents how the dotfiles, scripts, runtime invariants, and deskto
 `.profile`, `.bashrc`, `.zshrc`, `bootstrap.sh`, and `termux-dwm.sh` all place `$HOME/bin` **ahead** of `$PREFIX/bin` (`$SYS_PREFIX/bin`). Two wrappers rely on this ordering:
 
 1. **`~/bin/st`** — Shadows the underlying `st` binary (`~/.local/bin/st`, built from `~/src/suckless/st`, or fallback system `st`), which hardcodes a pixel-sized font and ignores `Xft.dpi`. Unless the caller explicitly passes `-f`, `-h`, or `-v` (scanning stops at `-e` or `--`), the wrapper finds the real `st` binary in `PATH` (`~/.local/bin/st` wins ahead of `$PREFIX/bin/st`) and execs it with `-f "${DWM_ST_FONT:-monospace:size=10:antialias=true:autohint=false}"`, using point size so glyphs scale crisply with `Xft.dpi`.
-2. **`~/bin/xdg-open`** — Shadows Termux's default `xdg-open` symlink (which delegates to Android's `termux-open`).
-   - When `DISPLAY` is set and its X11 Unix socket exists (or `--x11` / `XDG_OPEN_X11=1`), it hydrates `$XDG_RUNTIME_DIR/dwm-gpu-<N>.env` if called from an external shell, ensures `XDG_DATA_DIRS` includes `$PREFIX/share`, and dispatches via `gio open` (`mimeapps.list` + `~/.local/share/applications`).
-   - Outside X11 (or with `--android` / `XDG_OPEN_ANDROID=1`), it falls back to `termux-open` (Android intents).
+2. **`~/bin/xdg-open`** — Shadows Termux's default `xdg-open` symlink (which delegates to Android's `termux-open`), while remaining portable across Linux/Wayland/BSD/macOS.
+   - When `DISPLAY` is set and its X11 Unix socket exists (or `--x11` / `XDG_OPEN_X11=1`), it hydrates `$XDG_RUNTIME_DIR/dwm-gpu-<N>.env` if called from an external shell, ensures `XDG_DATA_DIRS` includes `$PREFIX/share`, and dispatches via `gio open` (`mimeapps.list` + `~/.local/share/applications`) with fallback to the real system `xdg-open`.
+   - Outside X11 on Termux (or with `--android` / `XDG_OPEN_ANDROID=1`), it falls back to `termux-open` (Android intents); on non-Termux Unix (e.g., Wayland/BSD/macOS), it delegates to the real system `xdg-open` or `open`.
    - Supports `--resolve <target>` to print `MODE=`, `MIME=`, and `HANDLER=` without launching anything.
 
 ### 4. Bootstrapping (`~/bin/bootstrap.sh`)
@@ -186,7 +186,7 @@ Subcommands: `copy` (`set`/`in`/`-i`), `paste` (`get`/`out`/`-o`), `daemon`, `st
 - **PulseAudio (`~/.config/pulse/`)**:
   - Persistent daemon (`exit-idle-time = -1`), 48 kHz `s16le`, `flat-volumes = no`, `realtime-scheduling = no`.
   - Exposes both `module-native-protocol-unix` (Termux/X11) and `module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1` (proot/chroot sessions via `PULSE_SERVER=127.0.0.1`).
-  - **Critical invariant**: Always use **`module-sles-sink` (OpenSL ES)** — **`module-aaudio-sink` deadlocks PulseAudio on Android 16 / Exynos**. `termux-dwm.sh` verifies responsiveness via `pactl info` and auto-restarts hung daemons.
+  - **Critical invariant**: Always keep **`module-sles-sink` (OpenSL ES)** for Android/Termux — **`module-aaudio-sink` deadlocks PulseAudio on Android 16 / Exynos**. `default.pa` also includes `module-udev-detect` and `module-detect` inside `.nofail` so standard Linux/BSD PulseAudio sessions detect hardware sinks automatically. `termux-dwm.sh` verifies responsiveness via `pactl info` and auto-restarts hung daemons.
 - **Status bar (`slstatus`, built from `~/src/suckless/slstatus`)**:
   - Compiled C status monitor (`~/.local/bin/slstatus`) updating X11 root `WM_NAME` every 2 s (`RAM used/total | DSK free | date`). Patched with `#ifdef __ANDROID__` guards in `components/load_avg.c` and `components/volume.c` so all components compile cleanly on both Termux/Bionic and standard Linux/BSD. Supports `-s` (stdout) and `-1` (one-shot).
 - **MIME & Desktop Routing (`.config/mimeapps.list` + `.local/share/applications/`)**:
@@ -194,7 +194,7 @@ Subcommands: `copy` (`set`/`in`/`-i`), `paste` (`get`/`out`/`-o`), `daemon`, `st
   - PDF/EPUB/DjVu/OXPS → `org.pwmt.zathura-pdf-mupdf.desktop` (`zathura`)
   - Directories → `thunar.desktop` (with `thunar-archive-plugin`, `file-roller`, `tumbler`, `gvfs`, and custom actions in `uca.xml`)
   - Images → `org.xfce.ristretto.desktop` (`ristretto`)
-  - Audio/Video → `mpv.desktop` (`mpv` configured with `vo=gpu`, `gpu-api=vulkan`, `ao=pulse`, `hwdec=no`)
+  - Audio/Video → `mpv.desktop` (`mpv` configured with `vo=gpu`, `gpu-api=auto`, `ao=pulse,pipewire,alsa,opensles,sndio,`, `hwdec=auto-safe`)
   - Archives → `org.gnome.FileRoller.desktop`
   - Text/Source → `st-nvim.desktop` (`st -e nvim %F`)
 - **Root performance script (`~/bin/termux-steroids.sh`)**:

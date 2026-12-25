@@ -23,7 +23,7 @@ done
 IFS="$_old_ifs"
 
 if [ -z "$REAL_ST" ]; then
-    for _cand in "${PREFIX:-/data/data/com.termux/files/usr}/bin/st" /usr/bin/st /usr/local/bin/st; do
+    for _cand in "$HOME/.local/bin/st" "${PREFIX:-/data/data/com.termux/files/usr}/bin/st" /usr/bin/st /usr/local/bin/st; do
         if [ -x "$_cand" ] && [ "$_cand" != "$SELF_DIR/st" ]; then
             REAL_ST="$_cand"
             break

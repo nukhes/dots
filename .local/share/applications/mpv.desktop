@@ -2,7 +2,7 @@
 Version=1.0
 Type=Application
 Name=mpv Media Player
-Comment=Play movies and audio (Vulkan + PulseAudio)
+Comment=Play movies and audio
 Exec=mpv --player-operation-mode=pseudo-gui -- %U
 Icon=mpv
 Terminal=false

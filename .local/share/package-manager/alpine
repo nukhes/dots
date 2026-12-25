@@ -19,12 +19,16 @@ pkgconf
 libx11-dev
 libxft-dev
 libxinerama-dev
+libxfixes
 fontconfig-dev
 freetype-dev
+font-dejavu
 ncurses
 dbus-x11
+xrdb
 setxkbmap
 udiskie
 xdg-utils
 pipewire
 pipewire-pulse
+wireplumber

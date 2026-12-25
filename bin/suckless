@@ -152,14 +152,17 @@ detect_pkg_config() {
     printf '\n'
 }
 
-# Test whether a linker flag works with $BUILD_CC
+# Test whether a linker flag works with $BUILD_CC (temp .c file works on all POSIX C compilers)
 probe_cc_lib() {
     _pcl_flag="$1"
     init_workdir
+    _pcl_src="$WORK_DIR/probe_lib.c"
     _pcl_bin="$WORK_DIR/probe_lib"
-    printf 'int main(void) { return 0; }\n' | \
-        "$BUILD_CC" -x c - $_pcl_flag -o "$_pcl_bin" >/dev/null 2>&1 || return 1
-    rm -f "$_pcl_bin"
+    printf 'int main(void) { return 0; }\n' >"$_pcl_src"
+    # Word splitting on flag is intentional
+    # shellcheck disable=SC2086
+    "$BUILD_CC" "$_pcl_src" $_pcl_flag -o "$_pcl_bin" >/dev/null 2>&1 || return 1
+    rm -f "$_pcl_src" "$_pcl_bin"
     return 0
 }
 
@@ -169,12 +172,13 @@ probe_cc_compile() {
     _pcc_cflags="$2"
     _pcc_libs="$3"
     init_workdir
+    _pcc_src="$WORK_DIR/probe_compile.c"
     _pcc_bin="$WORK_DIR/probe_compile"
+    printf '%s\n' "$_pcc_code" >"$_pcc_src"
     # Word splitting on flags is intentional
     # shellcheck disable=SC2086
-    printf '%s\n' "$_pcc_code" | \
-        "$BUILD_CC" -x c $_pcc_cflags - $_pcc_libs -o "$_pcc_bin" >/dev/null 2>&1 || return 1
-    rm -f "$_pcc_bin"
+    "$BUILD_CC" $_pcc_cflags "$_pcc_src" $_pcc_libs -o "$_pcc_bin" >/dev/null 2>&1 || return 1
+    rm -f "$_pcc_src" "$_pcc_bin"
     return 0
 }
 

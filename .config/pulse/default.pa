@@ -15,10 +15,13 @@ load-module module-native-protocol-unix
 ### Loopback TCP socket (used by proot/chroot Linux sessions via PULSE_SERVER=127.0.0.1)
 load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1
 
-### Android audio output: use OpenSL ES (stable across Android/Exynos versions;
-### module-aaudio-sink deadlocks PulseAudio on Android 16 / Exynos).
+### Audio hardware output (OS-agnostic under .nofail):
+### - Android/Termux: OpenSL ES (module-sles-sink; module-aaudio-sink deadlocks on Android 16 / Exynos)
+### - Linux/BSD PulseAudio: udev/ALSA/OSS auto-detection (ignored on Termux where modules are absent)
 .nofail
 load-module module-sles-sink
+load-module module-udev-detect
+load-module module-detect
 .fail
 
 ### Routing, fallback, and power management

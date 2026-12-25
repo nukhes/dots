@@ -199,14 +199,14 @@ fmt_kb() {
 
 path_perm_octal() {
     if command -v stat >/dev/null 2>&1; then
-        stat -c '%a' "$1" 2>/dev/null || true
+        stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true
     fi
 }
 
 file_size_bytes() {
     if [ -f "$1" ]; then
         if command -v stat >/dev/null 2>&1; then
-            stat -c '%s' "$1" 2>/dev/null || wc -c <"$1" | tr -d '[:space:]'
+            stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1" 2>/dev/null || wc -c <"$1" | tr -d '[:space:]'
         else
             wc -c <"$1" | tr -d '[:space:]'
         fi
@@ -642,12 +642,17 @@ check_binaries_and_packages() {
             "Restore ~/bin/termux-clip for seamless Android <-> X11 <-> Termux clipboard sync"
     fi
 
-    # Core required binaries
-    for _cbp_req in termux-x11 dwm dbus-run-session; do
+    # Core required binaries (platform-aware: termux-x11 on Android, Xorg/startx on Linux/Unix)
+    if [ "$HOST_PLATFORM" = "termux-android" ]; then
+        _cbp_reqs="termux-x11 dwm dbus-run-session"
+    else
+        _cbp_reqs="dwm"
+    fi
+    for _cbp_req in $_cbp_reqs; do
         if command -v "$_cbp_req" >/dev/null 2>&1; then
             report_pass "Core binary present: $_cbp_req ($(command -v "$_cbp_req"))"
         else
-            report_fail "Missing core binary: $_cbp_req" "Install via pkg/package manager before starting dwm"
+            report_fail "Missing core binary: $_cbp_req" "Install via package manager or '~/bin/suckless install'"
         fi
     done
 

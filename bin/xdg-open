@@ -19,7 +19,8 @@ else
 fi
 
 SCRIPT_NAME="$(basename -- "$0")"
-SELF_PATH="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$SCRIPT_NAME"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SELF_PATH="$SELF_DIR/$SCRIPT_NAME"
 if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
     DOC_TMPDIR="$TMPDIR"
 elif [ -d "$SYS_PREFIX/tmp" ]; then
@@ -139,11 +140,49 @@ resolve_handler() {
     printf '%s\n' "${_rh_h:-none}"
 }
 
+is_termux() {
+    [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux/files/usr ]
+}
+
+find_system_xdg_open() {
+    _fxo_old_ifs="$IFS"
+    IFS=:
+    for _fxo_dir in $PATH; do
+        [ -n "$_fxo_dir" ] || _fxo_dir="."
+        [ "$_fxo_dir" = "$SELF_DIR" ] && continue
+        _fxo_cand="$_fxo_dir/xdg-open"
+        if [ -x "$_fxo_cand" ] && [ ! -d "$_fxo_cand" ] && [ "$_fxo_cand" != "$SELF_PATH" ]; then
+            case "$(readlink "$_fxo_cand" 2>/dev/null || true)" in
+                *termux-open*) continue ;;
+            esac
+            IFS="$_fxo_old_ifs"
+            printf '%s\n' "$_fxo_cand"
+            return 0
+        fi
+    done
+    IFS="$_fxo_old_ifs"
+    return 1
+}
+
 open_android() {
     if command -v termux-open >/dev/null 2>&1; then
         exec termux-open "$@"
     fi
     printf '%s: termux-open not found\n' "$SCRIPT_NAME" >&2
+    exit 1
+}
+
+open_system() {
+    if _os_sys="$(find_system_xdg_open)"; then
+        exec "$_os_sys" "$@"
+    fi
+    if command -v gio >/dev/null 2>&1; then
+        exec gio open "$@"
+    fi
+    if command -v open >/dev/null 2>&1; then
+        exec open "$@"
+    fi
+    printf '%s: no system opener found for %s\n' "$SCRIPT_NAME" "$1" >&2
     exit 1
 }
 
@@ -160,7 +199,7 @@ open_x11() {
     # Graceful fallbacks if GIO couldn't launch a handler
     case "$_ox_target" in
         http://*|https://*|about:*|chrome:*)
-            for _ox_br in "${BROWSER:-}" chromium-browser chromium; do
+            for _ox_br in "${BROWSER:-}" chromium-browser chromium firefox; do
                 [ -n "$_ox_br" ] || continue
                 if command -v "$_ox_br" >/dev/null 2>&1; then
                     nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
@@ -175,12 +214,8 @@ open_x11() {
         return 0
     fi
 
-    _ox_sys="$SYS_PREFIX/bin/xdg-open"
-    if [ -x "$_ox_sys" ] && [ "$_ox_sys" != "$SELF_PATH" ]; then
-        case "$(readlink "$_ox_sys" 2>/dev/null || true)" in
-            *termux-open*) ;;
-            *) exec "$_ox_sys" "$_ox_target" ;;
-        esac
+    if _ox_sys="$(find_system_xdg_open)"; then
+        exec "$_ox_sys" "$_ox_target"
     fi
 
     printf '%s: no X11 handler found for %s\n' "$SCRIPT_NAME" "$_ox_target" >&2
@@ -216,8 +251,10 @@ main() {
     if [ "$_m_mode" = "auto" ]; then
         if x11_is_active; then
             _m_mode="x11"
-        else
+        elif is_termux && command -v termux-open >/dev/null 2>&1; then
             _m_mode="android"
+        else
+            _m_mode="system"
         fi
     fi
 
@@ -228,11 +265,11 @@ main() {
         exit 0
     fi
 
-    if [ "$_m_mode" = "x11" ]; then
-        open_x11 "$_m_target"
-    else
-        open_android "$@"
-    fi
+    case "$_m_mode" in
+        x11)     open_x11 "$_m_target" ;;
+        android) open_android "$@" ;;
+        *)       open_system "$@" ;;
+    esac
 }
 
 main "$@"
