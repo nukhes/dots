@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/python3
+#!/usr/bin/env python3
 """termux-clip: Seamless clipboard bridge between Android, Termux:X11, X11,
 and Termux CLI tools (Neovim, tmux, shells, scripts).
 
@@ -56,8 +56,18 @@ def detect_prefix() -> str:
     return "/usr"
 
 
+def detect_tmpdir() -> str:
+    tmpdir = os.environ.get("TMPDIR", "")
+    if tmpdir and os.path.isdir(tmpdir):
+        return tmpdir
+    prefix_tmp = f"{detect_prefix()}/tmp"
+    if os.path.isdir(prefix_tmp):
+        return prefix_tmp
+    return "/tmp"
+
+
 def get_runtime_dir() -> Path:
-    rdir = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or f"{detect_prefix()}/tmp"
+    rdir = os.environ.get("XDG_RUNTIME_DIR") or detect_tmpdir()
     p = Path(rdir)
     p.mkdir(parents=True, exist_ok=True)
     return p
@@ -92,13 +102,23 @@ def read_cache() -> bytes:
         return b""
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write")
+        written += n
+
+
 def write_cache(data: bytes) -> None:
     p = cache_path()
     tmp = p.with_suffix(f".tmp.{os.getpid()}")
     try:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, data)
+            _write_all(fd, data)
         finally:
             os.close(fd)
         os.replace(str(tmp), str(p))
@@ -132,7 +152,8 @@ class TermuxAPIBridge:
             self._apk_installed = False
             self._last_error = "termux-api CLI not installed"
             return False
-        cmd_bin = shutil.which("cmd")
+        is_android = os.path.exists("/system/bin/getprop") or bool(os.environ.get("TERMUX_VERSION"))
+        cmd_bin = shutil.which("cmd") if is_android else None
         if cmd_bin:
             try:
                 res = subprocess.run(
@@ -244,7 +265,7 @@ def try_osc52_copy(data: bytes) -> bool:
             seq = f"\033Ptmux;\033\033]52;c;{b64}\007\033\\".encode("ascii")
         else:
             seq = f"\033]52;c;{b64}\007".encode("ascii")
-        os.write(tty_fd, seq)
+        _write_all(tty_fd, seq)
         return True
     except OSError:
         return False
@@ -283,6 +304,7 @@ SELECTION_NOTIFY = 31
 
 XA_PRIMARY = 1
 XA_ATOM = 4
+XA_INTEGER = 19
 XA_STRING = 31
 
 XFIXES_SELECTION_NOTIFY = 0
@@ -587,6 +609,7 @@ class X11ClipboardClient:
         selection: int,
         timeout: float = 0.8,
         on_selection_request=None,
+        on_xfixes=None,
     ) -> Optional[bytes]:
         """Synchronously request selection text (UTF8_STRING -> XA_STRING),
         supporting INCR transfers and answering any interleaved SelectionRequests."""
@@ -594,6 +617,7 @@ class X11ClipboardClient:
         if owner == NONE or owner == self.win:
             return None
 
+        xf_sel_type = self.xfixes_event_base + XFIXES_SELECTION_NOTIFY
         for target in (self.ATOM_UTF8_STRING, XA_STRING):
             self.x11.XDeleteProperty(self.dpy, self.win, self.ATOM_CLIP_PROP)
             self.x11.XConvertSelection(
@@ -621,6 +645,10 @@ class X11ClipboardClient:
 
                 if ev.type == SELECTION_REQUEST and on_selection_request is not None:
                     on_selection_request(ev.xselectionrequest)
+                    continue
+
+                if self.has_xfixes and ev.type == xf_sel_type and on_xfixes is not None:
+                    on_xfixes(ev.xfixes_selection)
                     continue
 
                 if not incr_mode and ev.type == SELECTION_NOTIFY:
@@ -689,7 +717,7 @@ class X11ClipboardClient:
                 self.dpy,
                 req.requestor,
                 prop,
-                self.intern("INTEGER"),
+                XA_INTEGER,
                 32,
                 PROP_MODE_REPLACE,
                 ctypes.byref(ts),
@@ -912,6 +940,7 @@ class ClipboardBridgeDaemon:
                 self.x11.ATOM_CLIPBOARD,
                 timeout=0.5,
                 on_selection_request=self._on_selection_request,
+                on_xfixes=self._handle_xfixes_selection,
             )
             if data is not None and len(data) > 0:
                 # Keep current CLIPBOARD owner intact (preserves rich formats in Chromium/Termux:X11),
@@ -930,6 +959,7 @@ class ClipboardBridgeDaemon:
                 self.x11.ATOM_PRIMARY,
                 timeout=0.4,
                 on_selection_request=self._on_selection_request,
+                on_xfixes=self._handle_xfixes_selection,
             )
             if data is not None and len(data) > 0:
                 # Propagate PRIMARY (e.g. st mouse selection) to CLIPBOARD -> Termux:X11 -> Android
@@ -957,6 +987,7 @@ class ClipboardBridgeDaemon:
                         self.x11.ATOM_CLIPBOARD,
                         timeout=0.5,
                         on_selection_request=self._on_selection_request,
+                        on_xfixes=self._handle_xfixes_selection,
                     )
                     if fresh is not None:
                         self._update_buffer(
@@ -1121,7 +1152,10 @@ def cmd_paste(args: argparse.Namespace) -> int:
 
     # Fallback 1: Direct one-shot X11 CLIPBOARD read if display socket is active
     disp = args.display or os.environ.get("DISPLAY") or f":{os.environ.get('DWM_DISPLAY', '0')}"
-    x_sock = Path(os.environ.get("TMPDIR", f"{detect_prefix()}/tmp")) / ".X11-unix" / f"X{parse_display_num(disp)}"
+    disp_num = parse_display_num(disp)
+    x_sock = Path(detect_tmpdir()) / ".X11-unix" / f"X{disp_num}"
+    if not x_sock.exists():
+        x_sock = Path("/tmp/.X11-unix") / f"X{disp_num}"
     if x_sock.exists():
         try:
             client = X11ClipboardClient(disp, retries=1)

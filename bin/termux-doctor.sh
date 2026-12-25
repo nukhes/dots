@@ -29,10 +29,18 @@ SCRIPT_NAME="$(basename -- "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
 DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$SCRIPT_DIR/termux-dwm.sh}"
-SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/bin/termux-status}"
-CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME/bin/termux-clip}"
+SLSTATUS_BIN="${SLSTATUS_BIN:-$SCRIPT_DIR/termux-status}"
+CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
+ST_WRAPPER_BIN="${ST_WRAPPER_BIN:-$SCRIPT_DIR/st}"
+XDG_OPEN_BIN="${XDG_OPEN_BIN:-$SCRIPT_DIR/xdg-open}"
 
-DOC_TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+    DOC_TMPDIR="$TMPDIR"
+elif [ -d "$SYS_PREFIX/tmp" ]; then
+    DOC_TMPDIR="$SYS_PREFIX/tmp"
+else
+    DOC_TMPDIR="/tmp"
+fi
 DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR}"
 DOC_XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 DOC_XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -582,17 +590,17 @@ check_binaries_and_packages() {
     # Managed scripts in ~/bin
     check_script_file "$DWM_SCRIPT_BIN" "termux-dwm.sh" 1
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
-    check_script_file "$HOME/bin/st" "st wrapper" 1
-    check_script_file "$HOME/bin/xdg-open" "xdg-open wrapper" 1
+    check_script_file "$ST_WRAPPER_BIN" "st wrapper" 1
+    check_script_file "$XDG_OPEN_BIN" "xdg-open wrapper" 1
 
     # Verify st wrapper actually wins in PATH
     _cbp_st="$(command -v st 2>/dev/null || true)"
     if [ -z "$_cbp_st" ]; then
         report_warn "'st' not found in PATH" "Install st or add ~/bin to PATH"
-    elif [ "$_cbp_st" = "$HOME/bin/st" ]; then
+    elif [ "$_cbp_st" = "$ST_WRAPPER_BIN" ]; then
         report_pass "'st' resolves to HiDPI wrapper: $_cbp_st"
     else
-        report_warn "'st' resolves to $_cbp_st instead of $HOME/bin/st" \
+        report_warn "'st' resolves to $_cbp_st instead of $ST_WRAPPER_BIN" \
             "Stock st hardcodes pixelsize=12 and ignores Xft.dpi; put \$HOME/bin before \$PREFIX/bin in PATH"
     fi
 
@@ -1418,8 +1426,8 @@ verify_mime_use_case() {
     _vmu_exp_desktop="$4"
     _vmu_exp_bin="$5"
 
-    if [ -x "$HOME/bin/xdg-open" ]; then
-        _vmu_out="$("$HOME/bin/xdg-open" --x11 --resolve "$_vmu_target" 2>/dev/null || true)"
+    if [ -x "$XDG_OPEN_BIN" ]; then
+        _vmu_out="$("$XDG_OPEN_BIN" --x11 --resolve "$_vmu_target" 2>/dev/null || true)"
         _vmu_mime="$(printf '%s\n' "$_vmu_out" | sed -n 's/^MIME=//p' | head -n 1)"
         _vmu_desk="$(printf '%s\n' "$_vmu_out" | sed -n 's/^HANDLER=//p' | head -n 1)"
     else
@@ -1473,13 +1481,13 @@ check_real_use_cases() {
 
     # 7.1 Verify xdg-open wrapper precedence (must override Termux's termux-open symlink)
     _cru_xo="$(command -v xdg-open 2>/dev/null || true)"
-    if [ "$_cru_xo" = "$HOME/bin/xdg-open" ]; then
+    if [ "$_cru_xo" = "$XDG_OPEN_BIN" ]; then
         report_pass "xdg-open resolves to context-aware X11/Android wrapper: $_cru_xo"
     elif [ -L "$_cru_xo" ]; then
         report_fail "xdg-open resolves to $_cru_xo (symlink to termux-open; breaks X11 URL/file opening)" \
             "Ensure ~/bin/xdg-open is executable and \$HOME/bin precedes \$PREFIX/bin in PATH"
     else
-        report_warn "xdg-open resolves to ${_cru_xo:-missing} (expected $HOME/bin/xdg-open)"
+        report_warn "xdg-open resolves to ${_cru_xo:-missing} (expected $XDG_OPEN_BIN)"
     fi
 
     # 7.2 Create isolated sandbox with real synthetic files for MIME + archive roundtrip tests
@@ -1499,7 +1507,10 @@ check_real_use_cases() {
     verify_mime_use_case "Open Image" "$_cru_tmp/sample.png" "image/png" "org.xfce.ristretto.desktop" "ristretto"
 
     # Video MIME check (scheme/type directly via gio)
-    _cru_vid="$(XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/share" gio mime video/mp4 2>/dev/null | sed -n 's/^Default application for.*:[[:space:]]*//p' | head -n 1)"
+    _cru_vid=""
+    if command -v gio >/dev/null 2>&1; then
+        _cru_vid="$(XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/share" gio mime video/mp4 2>/dev/null | sed -n 's/^Default application for.*:[[:space:]]*//p' | head -n 1)"
+    fi
     if [ "$_cru_vid" = "mpv.desktop" ] && find_desktop_file "mpv.desktop" >/dev/null 2>&1 && command -v mpv >/dev/null 2>&1; then
         report_pass "Use case [Play Video/Audio]: video/mp4 -> mpv.desktop (mpv OK)"
     else
@@ -1632,7 +1643,8 @@ check_real_use_cases() {
 
     # 7.6 Clipboard Bridge Real Use Case (non-destructive roundtrip + nvim/tmux wiring)
     if [ -x "$CLIPBOARD_BIN" ]; then
-        _cru_saved="$("$CLIPBOARD_BIN" paste 2>/dev/null || true)"
+        _cru_saved_file="$DOC_TMPDIR/termux-doctor-clip.$$"
+        "$CLIPBOARD_BIN" paste >"$_cru_saved_file" 2>/dev/null || :
         _cru_probe="termux-doctor-probe-$$"
         if "$CLIPBOARD_BIN" copy --no-osc52 "$_cru_probe" >/dev/null 2>&1; then
             _cru_got="$("$CLIPBOARD_BIN" paste 2>/dev/null || true)"
@@ -1644,12 +1656,13 @@ check_real_use_cases() {
         else
             report_fail "Use case [Clipboard Bridge]: copy command failed"
         fi
-        # Restore user's previous clipboard contents cleanly
-        if [ -n "$_cru_saved" ]; then
-            printf '%s' "$_cru_saved" | "$CLIPBOARD_BIN" copy --no-osc52 >/dev/null 2>&1 || :
+        # Restore user's previous clipboard contents byte-for-byte
+        if [ -s "$_cru_saved_file" ]; then
+            "$CLIPBOARD_BIN" copy --no-osc52 <"$_cru_saved_file" >/dev/null 2>&1 || :
         else
             "$CLIPBOARD_BIN" clear >/dev/null 2>&1 || :
         fi
+        rm -f "$_cru_saved_file"
 
         _cru_cb_wire=""
         grep -q 'termux-clip' "$DOC_XDG_CONFIG_HOME/nvim/init.lua" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }nvim"

@@ -53,6 +53,17 @@ detect_prefix() {
     fi
 }
 
+detect_tmpdir() {
+    _dt_prefix="${1:-$(detect_prefix)}"
+    if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+        printf '%s\n' "$TMPDIR"
+    elif [ -d "$_dt_prefix/tmp" ]; then
+        printf '%s\n' "$_dt_prefix/tmp"
+    else
+        printf '%s\n' /tmp
+    fi
+}
+
 detect_platform() {
     if [ -e /system/bin/getprop ] || [ -n "${TERMUX_VERSION:-}" ]; then
         printf 'termux-android\n'
@@ -128,8 +139,14 @@ find_vulkan_icds() {
     FOUND_SW_ICD=""
     FOUND_TURNIP_ICD=""
 
-    for _fvi_dir in $(list_vulkan_icd_dirs "$_fvi_prefix"); do
-        [ -d "$_fvi_dir" ] || continue
+    _fvi_old_ifs="$IFS"
+    IFS='
+'
+    set -f
+    _fvi_dirs="$(list_vulkan_icd_dirs "$_fvi_prefix")"
+    for _fvi_dir in $_fvi_dirs; do
+        set +f
+        [ -d "$_fvi_dir" ] || { set -f; continue; }
         for _fvi_f in "$_fvi_dir"/*.json; do
             [ -f "$_fvi_f" ] || continue
             _fvi_base="$(basename "$_fvi_f" | tr '[:upper:]' '[:lower:]')"
@@ -148,7 +165,10 @@ find_vulkan_icds() {
                 [ -z "$FOUND_NATIVE_ICD" ] && FOUND_NATIVE_ICD="$_fvi_f"
             fi
         done
+        set -f
     done
+    set +f
+    IFS="$_fvi_old_ifs"
 }
 
 probe_vulkan_icd() {
@@ -180,8 +200,7 @@ probe_vulkan_icd() {
         return 0
     fi
 
-    _pvi_tmp="${TMPDIR:-${HOST_PREFIX:-/tmp}/tmp}/gpu-stack-vk.$$"
-    [ -d "$(dirname -- "$_pvi_tmp")" ] || _pvi_tmp="/tmp/gpu-stack-vk.$$"
+    _pvi_tmp="$(detect_tmpdir "${HOST_PREFIX:-}")/gpu-stack-vk.$$"
     if ! run_with_timeout 6 env -u DISPLAY \
         VK_ICD_FILENAMES="$_pvi_icd" VK_DRIVER_FILES="$_pvi_icd" \
         vulkaninfo >"$_pvi_tmp" 2>/dev/null; then
@@ -690,7 +709,7 @@ cmd_audit() {
 
     # 5. VirGL socket health (if virpipe active)
     if [ "${GALLIUM_DRIVER:-}" = "virpipe" ]; then
-        _aud_sock="${GPU_VIRGL_SOCKET:-${TMPDIR:-/tmp}/.virgl_test}"
+        _aud_sock="${GPU_VIRGL_SOCKET:-$(detect_tmpdir)/.virgl_test}"
         if [ -S "$_aud_sock" ]; then
             printf '[PASS] VirGL socket active: %s\n' "$_aud_sock"
         else

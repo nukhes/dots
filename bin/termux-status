@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/python3
+#!/usr/bin/env python3
 """Lightweight slstatus-style status bar daemon for dwm (Termux/Linux).
 
 Updates the X11 root window WM_NAME directly via libX11 (ctypes), keeping a
@@ -24,7 +24,17 @@ from typing import Callable
 # ---------------------------------------------------------------------------
 # Configuration (edit here, slstatus config.h style)
 # ---------------------------------------------------------------------------
-DEFAULT_INTERVAL = float(os.environ.get("SLSTATUS_INTERVAL", "2.0"))
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+DEFAULT_INTERVAL = _env_float("SLSTATUS_INTERVAL", 2.0)
 SEPARATOR = " | "
 DATE_FORMAT = "%a %d/%m %H:%M"
 
@@ -462,7 +472,7 @@ def build_status(metrics: SystemMetrics) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="slstatus",
+        prog=os.path.basename(sys.argv[0]),
         description="Lightweight slstatus-style status monitor for dwm.",
     )
     parser.add_argument(
@@ -512,7 +522,7 @@ def main() -> int:
         try:
             x11 = X11RootStatus(display=args.display)
         except RuntimeError as exc:
-            print(f"slstatus: {exc}", file=sys.stderr)
+            print(f"{os.path.basename(sys.argv[0])}: {exc}", file=sys.stderr)
             return 1
 
     metrics = SystemMetrics()

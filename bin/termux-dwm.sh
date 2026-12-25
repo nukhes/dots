@@ -33,7 +33,14 @@ case ":$PATH:" in
 esac
 export PATH
 
-export TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+    :
+elif [ -d "$SYS_PREFIX/tmp" ]; then
+    TMPDIR="$SYS_PREFIX/tmp"
+else
+    TMPDIR="/tmp"
+fi
+export TMPDIR
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$TMPDIR}"
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
@@ -49,7 +56,14 @@ case ":${XDG_DATA_DIRS:-}:" in
     *)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
 esac
 
-export BROWSER="${BROWSER:-chromium-browser}"
+if [ -z "${BROWSER:-}" ]; then
+    if command -v chromium-browser >/dev/null 2>&1; then
+        BROWSER="chromium-browser"
+    else
+        BROWSER="chromium"
+    fi
+fi
+export BROWSER
 export TERMINAL="${TERMINAL:-st}"
 export EDITOR="${EDITOR:-nvim}"
 export VISUAL="${VISUAL:-nvim}"
@@ -103,8 +117,8 @@ GPU_ENV_FILE="$XDG_RUNTIME_DIR/dwm-gpu-${DISPLAY_NUM}.env"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
 APP_LOG_FIFO="$XDG_RUNTIME_DIR/dwm-x11log-${DISPLAY_NUM}.fifo"
 VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
-SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/bin/termux-status}"
-CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME/bin/termux-clip}"
+SLSTATUS_BIN="${SLSTATUS_BIN:-$SCRIPT_DIR/termux-status}"
+CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
 CLIP_SOCKET="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
 
 # Runtime state (supervisor process)
@@ -128,6 +142,22 @@ log() {
 die() {
     printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
     exit 1
+}
+
+sh_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+run_with_timeout() {
+    _rwt_sec="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 1 "$_rwt_sec" "$@"
+    else
+        "$@"
+    fi
 }
 
 usage() {
@@ -428,18 +458,18 @@ apply_gpu_env() {
     umask 077
     {
         printf '# Active dwm GPU & HiDPI stack snapshot for DISPLAY=%s\n' "$DISPLAY"
-        printf 'export DISPLAY=%s\n' "'$DISPLAY'"
+        printf 'export DISPLAY=%s\n' "$(sh_quote "$DISPLAY")"
         printf '%s\n' "$_age_script"
-        printf 'export CHROMIUM_USER_FLAGS=%s\n' "'${CHROMIUM_USER_FLAGS:-}'"
-        printf 'export GDK_SCALE=%s\n' "'$GDK_SCALE'"
-        printf 'export GDK_DPI_SCALE=%s\n' "'$GDK_DPI_SCALE'"
-        printf 'export QT_ENABLE_HIGHDPI_SCALING=%s\n' "'$QT_ENABLE_HIGHDPI_SCALING'"
-        printf 'export QT_AUTO_SCREEN_SCALE_FACTOR=%s\n' "'$QT_AUTO_SCREEN_SCALE_FACTOR'"
-        printf 'export QT_SCALE_FACTOR=%s\n' "'$QT_SCALE_FACTOR'"
-        printf 'export QT_FONT_DPI=%s\n' "'$QT_FONT_DPI'"
-        printf 'export XCURSOR_SIZE=%s\n' "'$XCURSOR_SIZE'"
-        printf 'export DWM_EFFECTIVE_SCALE=%s\n' "'$DISPLAY_SCALE'"
-        printf 'export DWM_EFFECTIVE_DPI=%s\n' "'$X11_DPI'"
+        printf 'export CHROMIUM_USER_FLAGS=%s\n' "$(sh_quote "${CHROMIUM_USER_FLAGS:-}")"
+        printf 'export GDK_SCALE=%s\n' "$(sh_quote "$GDK_SCALE")"
+        printf 'export GDK_DPI_SCALE=%s\n' "$(sh_quote "$GDK_DPI_SCALE")"
+        printf 'export QT_ENABLE_HIGHDPI_SCALING=%s\n' "$(sh_quote "$QT_ENABLE_HIGHDPI_SCALING")"
+        printf 'export QT_AUTO_SCREEN_SCALE_FACTOR=%s\n' "$(sh_quote "$QT_AUTO_SCREEN_SCALE_FACTOR")"
+        printf 'export QT_SCALE_FACTOR=%s\n' "$(sh_quote "$QT_SCALE_FACTOR")"
+        printf 'export QT_FONT_DPI=%s\n' "$(sh_quote "$QT_FONT_DPI")"
+        printf 'export XCURSOR_SIZE=%s\n' "$(sh_quote "$XCURSOR_SIZE")"
+        printf 'export DWM_EFFECTIVE_SCALE=%s\n' "$(sh_quote "$DISPLAY_SCALE")"
+        printf 'export DWM_EFFECTIVE_DPI=%s\n' "$(sh_quote "$X11_DPI")"
     } >"$GPU_ENV_FILE"
 }
 
@@ -509,14 +539,14 @@ pulse_is_healthy() {
     pulseaudio --check >/dev/null 2>&1 || return 1
     [ -S "$PULSE_RUNTIME_PATH/native" ] || return 1
     if command -v pactl >/dev/null 2>&1; then
-        timeout -k 1 2 pactl info >/dev/null 2>&1 || return 1
+        run_with_timeout 2 pactl info >/dev/null 2>&1 || return 1
     fi
     return 0
 }
 
 kill_pulse_daemon() {
     _kpd_pid="$(read_pid_file "$PULSE_RUNTIME_PATH/pid")"
-    timeout -k 1 2 pulseaudio --kill >/dev/null 2>&1 || :
+    run_with_timeout 2 pulseaudio --kill >/dev/null 2>&1 || :
 
     _kpd_i=0
     while [ "$_kpd_i" -lt 20 ]; do
@@ -570,7 +600,7 @@ start_audio() {
         export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
         _sa_sink=""
         if command -v pactl >/dev/null 2>&1; then
-            _sa_sink="$(timeout -k 1 2 pactl get-default-sink 2>/dev/null || true)"
+            _sa_sink="$(run_with_timeout 2 pactl get-default-sink 2>/dev/null || true)"
         fi
         log "PulseAudio ready (server=$PULSE_SERVER, sink=${_sa_sink:-unknown})"
     else
@@ -846,7 +876,7 @@ show_status() {
     if command -v pulseaudio >/dev/null 2>&1; then
         if pulse_is_healthy; then
             _ss_sink=""
-            command -v pactl >/dev/null 2>&1 && _ss_sink="$(timeout -k 1 2 pactl get-default-sink 2>/dev/null || true)"
+            command -v pactl >/dev/null 2>&1 && _ss_sink="$(run_with_timeout 2 pactl get-default-sink 2>/dev/null || true)"
             _ss_audio="healthy (sink: ${_ss_sink:-unknown})"
         elif pulseaudio --check >/dev/null 2>&1; then
             _ss_audio="unresponsive (needs restart)"
@@ -1080,11 +1110,13 @@ main() {
 
     # Launch dwm session in its own process group under a POSIX watcher subshell
     (
+        _sw_setsid=""
+        command -v setsid >/dev/null 2>&1 && _sw_setsid="setsid"
         if command -v dbus-run-session >/dev/null 2>&1; then
-            setsid dbus-run-session -- "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
+            $_sw_setsid dbus-run-session -- "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
         else
             log "Warning: dbus-run-session not found; starting without D-Bus"
-            setsid "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
+            $_sw_setsid "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
         fi
         _sw_pid=$!
         printf '%s\n' "$_sw_pid" >"$PGID_FILE"

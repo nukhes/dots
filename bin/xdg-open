@@ -19,7 +19,14 @@ else
 fi
 
 SCRIPT_NAME="$(basename -- "$0")"
-DOC_TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
+SELF_PATH="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$SCRIPT_NAME"
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+    DOC_TMPDIR="$TMPDIR"
+elif [ -d "$SYS_PREFIX/tmp" ]; then
+    DOC_TMPDIR="$SYS_PREFIX/tmp"
+else
+    DOC_TMPDIR="/tmp"
+fi
 DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR}"
 
 # Ensure XDG_DATA_DIRS includes $SYS_PREFIX/share so gio & xdg-mime find all
@@ -52,7 +59,7 @@ x11_is_active() {
     case "$_xia_num" in
         *[!0-9]*|"") return 1 ;;
     esac
-    [ -S "$DOC_TMPDIR/.X11-unix/X${_xia_num}" ]
+    [ -S "$DOC_TMPDIR/.X11-unix/X${_xia_num}" ] || [ -S "/tmp/.X11-unix/X${_xia_num}" ]
 }
 
 hydrate_session_env() {
@@ -69,7 +76,11 @@ hydrate_session_env() {
 detect_mime() {
     _dm_target="$1"
     case "$_dm_target" in
-        http://*|https://*)
+        http://*)
+            printf 'x-scheme-handler/http\n'
+            return 0
+            ;;
+        https://*)
             printf 'x-scheme-handler/https\n'
             return 0
             ;;
@@ -149,11 +160,13 @@ open_x11() {
     # Graceful fallbacks if GIO couldn't launch a handler
     case "$_ox_target" in
         http://*|https://*|about:*|chrome:*)
-            _ox_br="${BROWSER:-chromium-browser}"
-            if command -v "$_ox_br" >/dev/null 2>&1; then
-                nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
-                return 0
-            fi
+            for _ox_br in "${BROWSER:-}" chromium-browser chromium; do
+                [ -n "$_ox_br" ] || continue
+                if command -v "$_ox_br" >/dev/null 2>&1; then
+                    nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
+                    return 0
+                fi
+            done
             ;;
     esac
 
@@ -162,8 +175,12 @@ open_x11() {
         return 0
     fi
 
-    if [ -x "$SYS_PREFIX/bin/xdg-open" ] && [ ! -L "$SYS_PREFIX/bin/xdg-open" ]; then
-        exec "$SYS_PREFIX/bin/xdg-open" "$_ox_target"
+    _ox_sys="$SYS_PREFIX/bin/xdg-open"
+    if [ -x "$_ox_sys" ] && [ "$_ox_sys" != "$SELF_PATH" ]; then
+        case "$(readlink "$_ox_sys" 2>/dev/null || true)" in
+            *termux-open*) ;;
+            *) exec "$_ox_sys" "$_ox_target" ;;
+        esac
     fi
 
     printf '%s: no X11 handler found for %s\n' "$SCRIPT_NAME" "$_ox_target" >&2

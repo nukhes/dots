@@ -28,7 +28,7 @@
 	<name>Copy Path</name>
 	<submenu></submenu>
 	<unique-id>1798218853953821-3</unique-id>
-	<command>sh -c 'printf "%s" "$1" | "$HOME/bin/termux-clip" copy' sh %f</command>
+	<command>sh -c 'printf "%s" "$1" | termux-clip copy' sh %f</command>
 	<description>Copy full file or directory path to the system clipboard</description>
 	<range>1</range>
 	<patterns>*</patterns>

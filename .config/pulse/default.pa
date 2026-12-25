@@ -1,4 +1,3 @@
-#!/data/data/com.termux/files/usr/bin/pulseaudio -nF
 # PulseAudio user session script (Termux / X11 / proot)
 
 .fail
