@@ -65,6 +65,7 @@ export SDL_VIDEODRIVER="x11"
 export CLUTTER_BACKEND="x11"
 export MOZ_ENABLE_WAYLAND="0"
 export _JAVA_AWT_WM_NONREPARENTING="1"
+export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
 export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
 if [ "$DWM_DARK_THEME" = "true" ]; then
     export GTK_THEME="${GTK_THEME:-Adwaita-dark}"
@@ -77,6 +78,8 @@ DWM_FULLSCREEN="${DWM_FULLSCREEN:-true}"
 DWM_SCALE="${DWM_SCALE:-auto}"
 DWM_DPI="${DWM_DPI:-}"
 DWM_ST_FONT="${DWM_ST_FONT:-monospace:size=10:antialias=true:autohint=false}"
+DWM_EXIT_ON_APP_CLOSE="${DWM_EXIT_ON_APP_CLOSE:-true}"
+DWM_START_KEYRING="${DWM_START_KEYRING:-true}"
 export DWM_ST_FONT
 
 DISPLAY_SCALE="${DWM_EFFECTIVE_SCALE:-1}"
@@ -94,9 +97,11 @@ LOG_FILE="$LOG_DIR/session.log"
 PID_FILE="$XDG_RUNTIME_DIR/dwm-session-${DISPLAY_NUM}.pid"
 PGID_FILE="$XDG_RUNTIME_DIR/dwm-session-${DISPLAY_NUM}.pgid"
 X11_PID_FILE="$XDG_RUNTIME_DIR/dwm-x11-${DISPLAY_NUM}.pid"
+LOGCAT_PID_FILE="$XDG_RUNTIME_DIR/dwm-logcat-${DISPLAY_NUM}.pid"
 VIRGL_PID_FILE="$XDG_RUNTIME_DIR/dwm-virgl-${DISPLAY_NUM}.pid"
 GPU_ENV_FILE="$XDG_RUNTIME_DIR/dwm-gpu-${DISPLAY_NUM}.env"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
+APP_LOG_FIFO="$XDG_RUNTIME_DIR/dwm-x11log-${DISPLAY_NUM}.fifo"
 VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
 SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/bin/termux-status}"
 CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME/bin/termux-clip}"
@@ -104,6 +109,8 @@ CLIP_SOCKET="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
 
 # Runtime state (supervisor process)
 X11_WATCHER_PID=""
+APP_WATCHER_PID=""
+LOGCAT_PID=""
 SESSION_WATCHER_PID=""
 X11_PID=""
 SESSION_PID=""
@@ -147,6 +154,9 @@ Environment overrides:
   DWM_VIRGL_BACKEND      auto | native | angle-vulkan | angle-gl (default: auto)
   DWM_VK_ICD             Explicit Vulkan ICD JSON manifest override
   DWM_SKIP_X11_PREFS     Set to 1 to skip applying termux-x11 preferences
+  DWM_EXIT_ON_APP_CLOSE  true | false to end session when Termux:X11 app closes (default: true)
+  DWM_START_KEYRING      true | false to pre-start gnome-keyring secrets daemon (default: true)
+  NO_AT_BRIDGE           1 | 0 to disable GTK/Chromium AT-SPI accessibility bus (default: 1)
   CHROMIUM_USER_FLAGS    Override automatic Chromium GPU/scale flags
   SLSTATUS_BIN           Status bar executable (default: \$HOME/bin/termux-status)
   CLIPBOARD_BIN          Clipboard bridge executable (default: \$HOME/bin/termux-clip)
@@ -179,7 +189,7 @@ wait_pgid_exit() {
     _wpge_max="${2:-30}"
     _wpge_i=0
     while [ "$_wpge_i" -lt "$_wpge_max" ]; do
-        kill -0 -- "-$_wpge_pgid" 2>/dev/null || return 0
+        kill -0 "-$_wpge_pgid" 2>/dev/null || return 0
         sleep 0.1
         _wpge_i=$((_wpge_i + 1))
     done
@@ -202,10 +212,10 @@ terminate_pgid() {
     _tpg_pgid="$1"
     _tpg_grace="${2:-30}"
     [ -n "$_tpg_pgid" ] || return 0
-    kill -0 -- "-$_tpg_pgid" 2>/dev/null || return 0
-    kill -TERM -- "-$_tpg_pgid" 2>/dev/null || :
+    kill -0 "-$_tpg_pgid" 2>/dev/null || return 0
+    kill -TERM "-$_tpg_pgid" 2>/dev/null || :
     if ! wait_pgid_exit "$_tpg_pgid" "$_tpg_grace"; then
-        kill -KILL -- "-$_tpg_pgid" 2>/dev/null || :
+        kill -KILL "-$_tpg_pgid" 2>/dev/null || :
         wait_pgid_exit "$_tpg_pgid" 5 || :
     fi
 }
@@ -617,6 +627,12 @@ stop_existing_session() {
         rm -f "$X11_PID_FILE"
     fi
 
+    if [ -f "$LOGCAT_PID_FILE" ]; then
+        _ses_lpid="$(read_pid_file "$LOGCAT_PID_FILE")"
+        [ -n "$_ses_lpid" ] && terminate_pid "$_ses_lpid" 5
+        rm -f "$LOGCAT_PID_FILE"
+    fi
+
     if [ "$_ses_stopped" -eq 0 ]; then
         _ses_orphan=0
         if pgrep -x "dwm" >/dev/null 2>&1 || \
@@ -638,7 +654,8 @@ stop_existing_session() {
         fi
     fi
 
-    rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$VIRGL_SOCKET" "$CLIP_SOCKET"
+    rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$APP_LOG_FIFO" \
+          "$VIRGL_SOCKET" "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
 }
 
 on_signal() {
@@ -650,21 +667,33 @@ on_signal() {
 cleanup() {
     [ "$CLEANED_UP" -eq 1 ] && return 0
     CLEANED_UP=1
-    trap - EXIT INT TERM HUP
+    trap - EXIT
+    trap '' INT TERM HUP
 
     log "Shutting down dwm session gracefully..."
+
+    # 0. Stop Termux:X11 app-close logcat watcher first so its FIFO closes cleanly
+    if [ -z "$LOGCAT_PID" ] && [ -r "$LOGCAT_PID_FILE" ]; then
+        LOGCAT_PID="$(read_pid_file "$LOGCAT_PID_FILE")"
+    fi
+    if [ -n "$LOGCAT_PID" ]; then
+        terminate_pid "$LOGCAT_PID" 5
+        LOGCAT_PID=""
+    fi
+    [ -n "$APP_WATCHER_PID" ] && terminate_pid "$APP_WATCHER_PID" 5
+    APP_WATCHER_PID=""
 
     # 1. Stop desktop session & all child apps first while X11 is still alive
     if [ -z "$SESSION_PID" ] && [ -r "$PGID_FILE" ]; then
         SESSION_PID="$(read_pid_file "$PGID_FILE")"
     fi
     if [ -n "$SESSION_PID" ]; then
-        if kill -0 "$SESSION_PID" 2>/dev/null || kill -0 -- "-$SESSION_PID" 2>/dev/null; then
+        if kill -0 "$SESSION_PID" 2>/dev/null || kill -0 "-$SESSION_PID" 2>/dev/null; then
             kill -TERM "$SESSION_PID" 2>/dev/null || :
-            kill -TERM -- "-$SESSION_PID" 2>/dev/null || :
-            if ! wait_pid_exit "$SESSION_PID" 30 || ! wait_pgid_exit "$SESSION_PID" 10; then
+            kill -TERM "-$SESSION_PID" 2>/dev/null || :
+            if ! wait_pid_exit "$SESSION_PID" 25 || ! wait_pgid_exit "$SESSION_PID" 10; then
                 log "Force-stopping remaining session processes..."
-                kill -KILL -- "-$SESSION_PID" 2>/dev/null || :
+                kill -KILL "-$SESSION_PID" 2>/dev/null || :
                 kill -KILL "$SESSION_PID" 2>/dev/null || :
             fi
         fi
@@ -694,7 +723,8 @@ cleanup() {
     # 5. Close FIFO FD and clean runtime files
     exec 3>&- 2>/dev/null || :
     rm -f "$SOCKET_FILE" "$LOCK_FILE" "$PID_FILE" "$PGID_FILE" \
-          "$X11_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" "$EVENT_FIFO" "$CLIP_SOCKET"
+          "$X11_PID_FILE" "$LOGCAT_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" \
+          "$EVENT_FIFO" "$APP_LOG_FIFO" "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
     log "Session stopped cleanly."
 }
 
@@ -702,6 +732,7 @@ cleanup() {
 # Inner X11 / D-Bus session (runs as leader of its own process group)
 # ---------------------------------------------------------------------------
 run_session_inner() {
+    INNER_KEYRING_PID=""
     INNER_SLSTATUS_PID=""
     INNER_CLIP_PID=""
     INNER_DWM_PID=""
@@ -710,7 +741,8 @@ run_session_inner() {
     inner_cleanup() {
         [ "$INNER_CLEANED" -eq 1 ] && return 0
         INNER_CLEANED=1
-        trap - EXIT INT TERM HUP
+        trap - EXIT
+        trap '' INT TERM HUP
 
         if [ -n "$INNER_DWM_PID" ] && kill -0 "$INNER_DWM_PID" 2>/dev/null; then
             kill -TERM "$INNER_DWM_PID" 2>/dev/null || :
@@ -722,7 +754,10 @@ run_session_inner() {
         if [ -n "$INNER_CLIP_PID" ] && kill -0 "$INNER_CLIP_PID" 2>/dev/null; then
             terminate_pid "$INNER_CLIP_PID" 10
         fi
-        rm -f "$CLIP_SOCKET"
+        if [ -n "$INNER_KEYRING_PID" ] && kill -0 "$INNER_KEYRING_PID" 2>/dev/null; then
+            terminate_pid "$INNER_KEYRING_PID" 10
+        fi
+        rm -f "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
     }
 
     trap 'inner_cleanup; exit 0' INT TERM HUP
@@ -737,6 +772,14 @@ run_session_inner() {
         resolve_display_scaling
     fi
     load_xresources
+
+    if [ "${DWM_START_KEYRING:-true}" = "true" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && \
+       command -v gnome-keyring-daemon >/dev/null 2>&1; then
+        rm -f "$XDG_RUNTIME_DIR/keyring/control"
+        export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
+        gnome-keyring-daemon --replace --foreground --components=secrets >>"$LOG_FILE" 2>&1 </dev/null &
+        INNER_KEYRING_PID=$!
+    fi
 
     if [ -x "$CLIPBOARD_BIN" ]; then
         log "Starting clipboard bridge ($CLIPBOARD_BIN daemon --display $DISPLAY)..."
@@ -949,15 +992,20 @@ main() {
     # Launch Termux:X11 under a POSIX watcher subshell
     # -noreset prevents X.Org from wiping xrdb/Xft.dpi when short-lived setup clients exit
     # -dpi sets native server DPI matching the HiDPI scale at 1:1 physical panel resolution
+    _m_x11_start_ts="$(date '+%m-%d %H:%M:%S.000')"
     (
-        termux-x11 "$DISPLAY" -br -noreset -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 &
+        if command -v setsid >/dev/null 2>&1; then
+            setsid termux-x11 "$DISPLAY" -br -noreset -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 </dev/null &
+        else
+            termux-x11 "$DISPLAY" -br -noreset -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 </dev/null &
+        fi
         _xw_pid=$!
         printf '%s\n' "$_xw_pid" >"$X11_PID_FILE"
         trap 'kill -TERM "$_xw_pid" 2>/dev/null || :' TERM INT HUP
         _xw_rc=0
         wait "$_xw_pid" || _xw_rc=$?
         printf 'x11 %s\n' "$_xw_rc" >&3
-    ) </dev/null &
+    ) >>"$LOG_FILE" 2>&1 </dev/null &
     X11_WATCHER_PID=$!
 
     # Wait for X11 socket while verifying server stays alive
@@ -984,6 +1032,46 @@ main() {
         exit 1
     fi
 
+    # Watch for Termux:X11 Android app close (zero-polling via logcat on our own X11 PID).
+    # Backgrounding/switching apps emits one null surface (surfaceDestroyed) while keeping
+    # the client socket open; closing/exiting the app emits a second null surface when the
+    # client socketpair disconnects (handleLorieEvents -> X_NOTIFY_ERROR).
+    if [ "$DWM_EXIT_ON_APP_CLOSE" = "true" ] && [ -n "$X11_PID" ] && \
+       command -v logcat >/dev/null 2>&1; then
+        rm -f "$APP_LOG_FIFO" "$LOGCAT_PID_FILE"
+        mkfifo -m 0600 "$APP_LOG_FIFO"
+        (
+            logcat --pid="$X11_PID" -T "$_m_x11_start_ts" -v raw -s gles-renderer:D >"$APP_LOG_FIFO" 2>/dev/null </dev/null &
+            _aw_lpid=$!
+            printf '%s\n' "$_aw_lpid" >"$LOGCAT_PID_FILE"
+            trap 'kill -TERM "$_aw_lpid" 2>/dev/null || :; exit 0' TERM INT HUP
+
+            _aw_connected=0
+            _aw_nulls=0
+            while IFS= read -r _aw_line; do
+                case "$_aw_line" in
+                    "rendererSetWindow 0x0 "*|"rendererSetWindow (nil) "*|"rendererSetWindow 0 0 0"*)
+                        if [ "$_aw_connected" -eq 1 ]; then
+                            _aw_nulls=$((_aw_nulls + 1))
+                            if [ "$_aw_nulls" -ge 2 ]; then
+                                printf 'app_closed 0\n' >&3
+                                break
+                            fi
+                        fi
+                        ;;
+                    "rendererSetWindow "*|"Xlorie: new surface applied:"*)
+                        _aw_connected=1
+                        _aw_nulls=0
+                        ;;
+                esac
+            done <"$APP_LOG_FIFO"
+
+            kill -TERM "$_aw_lpid" 2>/dev/null || :
+            wait "$_aw_lpid" 2>/dev/null || :
+        ) >>"$LOG_FILE" 2>&1 </dev/null &
+        APP_WATCHER_PID=$!
+    fi
+
     sleep 0.2
     configure_x11_preferences
     if [ "${DWM_NO_ACTIVITY_LAUNCH:-0}" != "1" ] && command -v am >/dev/null 2>&1; then
@@ -993,18 +1081,18 @@ main() {
     # Launch dwm session in its own process group under a POSIX watcher subshell
     (
         if command -v dbus-run-session >/dev/null 2>&1; then
-            setsid dbus-run-session -- "$SCRIPT_PATH" --_session </dev/null &
+            setsid dbus-run-session -- "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
         else
             log "Warning: dbus-run-session not found; starting without D-Bus"
-            setsid "$SCRIPT_PATH" --_session </dev/null &
+            setsid "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
         fi
         _sw_pid=$!
         printf '%s\n' "$_sw_pid" >"$PGID_FILE"
-        trap 'kill -TERM -- "-$_sw_pid" "$_sw_pid" 2>/dev/null || :' TERM INT HUP
+        trap 'kill -TERM "-$_sw_pid" "$_sw_pid" 2>/dev/null || :' TERM INT HUP
         _sw_rc=0
         wait "$_sw_pid" || _sw_rc=$?
         printf 'session %s\n' "$_sw_rc" >&3
-    ) </dev/null &
+    ) >>"$LOG_FILE" 2>&1 </dev/null &
     SESSION_WATCHER_PID=$!
 
     # Wait briefly for PGID_FILE so cleanup knows SESSION_PID immediately
@@ -1018,7 +1106,7 @@ main() {
         _m_j=$((_m_j + 1))
     done
 
-    # Block cleanly until either Termux:X11 or the dwm session exits
+    # Block cleanly until Termux:X11 server, Termux:X11 app, or dwm session exits
     _m_ev_src=""
     _m_ev_rc=0
     if IFS=' ' read -r _m_ev_src _m_ev_rc <&3; then
@@ -1026,6 +1114,9 @@ main() {
             x11)
                 log "Termux:X11 exited (status ${_m_ev_rc:-0}); triggering graceful session shutdown..."
                 X11_PID=""
+                ;;
+            app_closed)
+                log "Termux:X11 app closed; triggering graceful session shutdown..."
                 ;;
             session)
                 log "dwm session exited (status ${_m_ev_rc:-0}); triggering graceful X11 shutdown..."
