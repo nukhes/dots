@@ -2,6 +2,8 @@
 set -eu
 
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# This is the default Google Antigravity install script, it will be used for all Linux Distros except Termux
 AGY_INSTALL_SCRIPT="https://antigravity.google/cli/install.sh"
 
 log() { printf '\033[1;32m==>\033[0m %s\n' "$1"; }
@@ -20,17 +22,15 @@ detect_distro() {
 }
 
 DISTRO=${1:-$(detect_distro)}
-PKG_FILE="$DIR/pkg.$DISTRO"
+PKG_FILE="$HOME/.local/share/package-manager/$DISTRO"
 
 [ -n "$DISTRO" ] || die "cannot detect distro"
 [ -f "$PKG_FILE" ] || die "missing $PKG_FILE"
 
-# Termux specific setup
-if [ "$DISTRO" = termux ] && [ ! -e "$HOME/var" ]; then
+# Termux storage setup
+if [ "$DISTRO" = termux ] && [ ! -e "$HOME/storage" ]; then
 	log "storage"
 	termux-setup-storage
-	rm -rf "$HOME/storage"
-	ln -s /sdcard "$HOME/var"
 fi
 
 # Install base packages
@@ -74,5 +74,7 @@ if [ ! -f "$SSH_KEY" ]; then
 	chmod 700 "$HOME/.ssh"
 	ssh-keygen -t ed25519 -N "" -f "$SSH_KEY" >/dev/null
 fi
+
+chmod +x "$HOME/bin/*.sh"
 
 log "done"
