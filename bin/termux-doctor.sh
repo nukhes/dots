@@ -30,6 +30,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
 DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$SCRIPT_DIR/termux-dwm.sh}"
 SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/bin/termux-status}"
+CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME/bin/termux-clip}"
 
 DOC_TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
 DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR}"
@@ -582,6 +583,7 @@ check_binaries_and_packages() {
     check_script_file "$DWM_SCRIPT_BIN" "termux-dwm.sh" 1
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
     check_script_file "$HOME/bin/st" "st wrapper" 1
+    check_script_file "$HOME/bin/xdg-open" "xdg-open wrapper" 1
 
     # Verify st wrapper actually wins in PATH
     _cbp_st="$(command -v st 2>/dev/null || true)"
@@ -602,6 +604,14 @@ check_binaries_and_packages() {
     else
         report_warn "No status bar binary found ($SLSTATUS_BIN or slstatus)" \
             "Restore ~/bin/termux-status or install slstatus"
+    fi
+
+    # Clipboard bridge script
+    if [ -x "$CLIPBOARD_BIN" ]; then
+        report_pass "Clipboard bridge available: $CLIPBOARD_BIN"
+    else
+        report_warn "Clipboard bridge not found or not executable: $CLIPBOARD_BIN" \
+            "Restore ~/bin/termux-clip for seamless Android <-> X11 <-> Termux clipboard sync"
     fi
 
     # Core required binaries
@@ -1075,6 +1085,7 @@ check_session_and_audio() {
     _csa_x11_sock="$DOC_TMPDIR/.X11-unix/X${DISPLAY_NUM}"
     _csa_x11_lock="$DOC_TMPDIR/.X${DISPLAY_NUM}-lock"
     _csa_virgl_sock="${GPU_VIRGL_SOCKET:-$DOC_TMPDIR/.virgl_test}"
+    _csa_clip_sock="$DOC_XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
 
     # Supervisor state
     if [ -f "$_csa_pid_file" ]; then
@@ -1123,11 +1134,19 @@ check_session_and_audio() {
                     "VirGL bridge crashed; inspect ~/.local/state/dwm/session.log"
             fi
         fi
+
+        if [ -S "$_csa_clip_sock" ]; then
+            report_pass "Clipboard bridge daemon active: $_csa_clip_sock"
+        elif [ -x "$CLIPBOARD_BIN" ]; then
+            report_warn "Session active but clipboard bridge socket missing: $_csa_clip_sock" \
+                "Check ~/.local/state/dwm/session.log or run 'termux-clip status'"
+        fi
     else
         # Stopped session: detect stale artifacts or orphaned processes
         _csa_stale=""
         for _csa_f in "$_csa_pgid_file" "$_csa_x11_pid_file" "$_csa_virgl_pid_file" \
-                      "$_csa_gpu_env_file" "$_csa_fifo" "$_csa_x11_sock" "$_csa_x11_lock" "$_csa_virgl_sock"; do
+                      "$_csa_gpu_env_file" "$_csa_fifo" "$_csa_x11_sock" "$_csa_x11_lock" \
+                      "$_csa_virgl_sock" "$_csa_clip_sock"; do
             if [ -e "$_csa_f" ] || [ -S "$_csa_f" ] || [ -p "$_csa_f" ]; then
                 _csa_stale="${_csa_stale:+$_csa_stale, }$(basename -- "$_csa_f")"
             fi
@@ -1258,6 +1277,7 @@ check_configs_and_display() {
             _ccd_fs="$(get_x11_pref_val "$_ccd_prefs" fullscreen)"
             _ccd_cutout="$(get_x11_pref_val "$_ccd_prefs" hideCutout)"
             _ccd_kbd="$(get_x11_pref_val "$_ccd_prefs" showAdditionalKbd)"
+            _ccd_clip="$(get_x11_pref_val "$_ccd_prefs" clipboardEnable)"
 
             if [ "$_ccd_mode" = "native" ] && [ "$_ccd_stretch" = "false" ]; then
                 report_pass "Termux:X11 resolution mode: native (displayStretch=false, 1:1 physical pixels)"
@@ -1271,6 +1291,13 @@ check_configs_and_display() {
             else
                 report_warn "Termux:X11 fullscreen=$_ccd_fs (expected $DWM_FULLSCREEN), hideCutout=$_ccd_cutout" \
                     "termux-dwm.sh applies these on boot unless DWM_SKIP_X11_PREFS=1"
+            fi
+
+            if [ "$_ccd_clip" = "true" ]; then
+                report_pass "Termux:X11 native Android clipboard bridge enabled (clipboardEnable=true)"
+            else
+                report_warn "Termux:X11 clipboardEnable is '${_ccd_clip:-false}' (expected true)" \
+                    "Enable via 'termux-x11-preference clipboardEnable:true' for Android <-> X11 clipboard sync"
             fi
         else
             report_info "Could not read termux-x11-preference list (Termux:X11 app may not be initialized)"
@@ -1371,6 +1398,271 @@ check_configs_and_display() {
 }
 
 # ---------------------------------------------------------------------------
+# 8. Real-World Use-Case Verification (Handlers, Archives, Thunar, Dark Theme)
+# ---------------------------------------------------------------------------
+find_desktop_file() {
+    _fdf_id="$1"
+    for _fdf_dir in "$DOC_XDG_DATA_HOME/applications" "$SYS_PREFIX/share/applications" /usr/local/share/applications /usr/share/applications; do
+        if [ -r "$_fdf_dir/$_fdf_id" ]; then
+            printf '%s\n' "$_fdf_dir/$_fdf_id"
+            return 0
+        fi
+    done
+    return 1
+}
+
+verify_mime_use_case() {
+    _vmu_label="$1"
+    _vmu_target="$2"
+    _vmu_exp_mime="$3"
+    _vmu_exp_desktop="$4"
+    _vmu_exp_bin="$5"
+
+    if [ -x "$HOME/bin/xdg-open" ]; then
+        _vmu_out="$("$HOME/bin/xdg-open" --x11 --resolve "$_vmu_target" 2>/dev/null || true)"
+        _vmu_mime="$(printf '%s\n' "$_vmu_out" | sed -n 's/^MIME=//p' | head -n 1)"
+        _vmu_desk="$(printf '%s\n' "$_vmu_out" | sed -n 's/^HANDLER=//p' | head -n 1)"
+    else
+        _vmu_mime="$_vmu_exp_mime"
+        _vmu_desk="$(XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/share" gio mime "$_vmu_exp_mime" 2>/dev/null | sed -n 's/^Default application for.*:[[:space:]]*//p' | head -n 1)"
+    fi
+
+    if [ -z "$_vmu_desk" ] || [ "$_vmu_desk" = "none" ]; then
+        report_fail "Use case [$_vmu_label]: no handler registered for ${_vmu_mime:-$_vmu_exp_mime}" \
+            "Configure ~/.config/mimeapps.list and run 'update-desktop-database ~/.local/share/applications'"
+        return 1
+    fi
+
+    _vmu_dpath="$(find_desktop_file "$_vmu_desk" 2>/dev/null || true)"
+    if [ -z "$_vmu_dpath" ]; then
+        report_fail "Use case [$_vmu_label]: handler '$_vmu_desk' (.desktop file not found)" \
+            "Verify ~/.local/share/applications and $SYS_PREFIX/share/applications"
+        return 1
+    fi
+
+    if [ -n "$_vmu_exp_bin" ] && ! command -v "$_vmu_exp_bin" >/dev/null 2>&1; then
+        report_fail "Use case [$_vmu_label]: handler '$_vmu_desk' resolved, but binary '$_vmu_exp_bin' is missing" \
+            "Install $_vmu_exp_bin"
+        return 1
+    fi
+
+    if [ -n "$_vmu_exp_desktop" ] && [ "$_vmu_desk" != "$_vmu_exp_desktop" ]; then
+        report_warn "Use case [$_vmu_label]: $_vmu_mime -> $_vmu_desk (expected $_vmu_exp_desktop)" \
+            "Update ~/.config/mimeapps.list if $_vmu_exp_desktop is preferred"
+        return 0
+    fi
+
+    report_pass "Use case [$_vmu_label]: $_vmu_mime -> $_vmu_desk ($_vmu_exp_bin OK)"
+    return 0
+}
+
+verify_theme_exists() {
+    _vte_kind="$1"   # themes | icons
+    _vte_name="$2"
+    for _vte_base in "$HOME/.$_vte_kind" "$DOC_XDG_DATA_HOME/$_vte_kind" "$SYS_PREFIX/share/$_vte_kind" "/usr/share/$_vte_kind"; do
+        if [ -d "$_vte_base/$_vte_name" ]; then
+            printf '%s\n' "$_vte_base/$_vte_name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_real_use_cases() {
+    section "7. Real-World Use Cases (Handlers, Archives, Thunar & Dark Theme)"
+
+    # 7.1 Verify xdg-open wrapper precedence (must override Termux's termux-open symlink)
+    _cru_xo="$(command -v xdg-open 2>/dev/null || true)"
+    if [ "$_cru_xo" = "$HOME/bin/xdg-open" ]; then
+        report_pass "xdg-open resolves to context-aware X11/Android wrapper: $_cru_xo"
+    elif [ -L "$_cru_xo" ]; then
+        report_fail "xdg-open resolves to $_cru_xo (symlink to termux-open; breaks X11 URL/file opening)" \
+            "Ensure ~/bin/xdg-open is executable and \$HOME/bin precedes \$PREFIX/bin in PATH"
+    else
+        report_warn "xdg-open resolves to ${_cru_xo:-missing} (expected $HOME/bin/xdg-open)"
+    fi
+
+    # 7.2 Create isolated sandbox with real synthetic files for MIME + archive roundtrip tests
+    _cru_tmp="$DOC_TMPDIR/termux-doctor-uc.$$"
+    mkdir -p "$_cru_tmp/dir" "$_cru_tmp/extract_zip" "$_cru_tmp/extract_tar" "$_cru_tmp/extract_7z"
+
+    # Real magic-header files
+    printf '%%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%%%EOF\n' >"$_cru_tmp/sample.pdf"
+    printf 'hello termux doctor\n' >"$_cru_tmp/sample.txt"
+    printf '\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\000\001\000\000\000\001\010\002\000\000\000\220wS\336' >"$_cru_tmp/sample.png"
+
+    # Real URL, PDF, Dir, Text, Image, Video MIME handler verification
+    verify_mime_use_case "Open HTTPS URL" "https://example.com" "x-scheme-handler/https" "chromium.desktop" "chromium-browser"
+    verify_mime_use_case "Open PDF" "$_cru_tmp/sample.pdf" "application/pdf" "org.pwmt.zathura-pdf-mupdf.desktop" "zathura"
+    verify_mime_use_case "Open Directory" "$_cru_tmp/dir" "inode/directory" "thunar.desktop" "thunar"
+    verify_mime_use_case "Open Text/Code" "$_cru_tmp/sample.txt" "text/plain" "st-nvim.desktop" "st"
+    verify_mime_use_case "Open Image" "$_cru_tmp/sample.png" "image/png" "org.xfce.ristretto.desktop" "ristretto"
+
+    # Video MIME check (scheme/type directly via gio)
+    _cru_vid="$(XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/share" gio mime video/mp4 2>/dev/null | sed -n 's/^Default application for.*:[[:space:]]*//p' | head -n 1)"
+    if [ "$_cru_vid" = "mpv.desktop" ] && find_desktop_file "mpv.desktop" >/dev/null 2>&1 && command -v mpv >/dev/null 2>&1; then
+        report_pass "Use case [Play Video/Audio]: video/mp4 -> mpv.desktop (mpv OK)"
+    else
+        report_warn "Use case [Play Video/Audio]: video/mp4 -> ${_cru_vid:-none} (mpv: $(command -v mpv 2>/dev/null || printf missing))" \
+            "Install mpv and configure ~/.local/share/applications/mpv.desktop + ~/.config/mimeapps.list"
+    fi
+
+    # 7.3 Real Archive Compression & Extraction Roundtrips (ZIP, TAR.GZ, 7Z) + FileRoller MIME
+    _cru_arch_ok=""
+    _cru_arch_fail=""
+
+    if command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+        if (cd "$_cru_tmp" && zip -q sample.zip sample.txt) && \
+           unzip -qq "$_cru_tmp/sample.zip" -d "$_cru_tmp/extract_zip" && \
+           cmp -s "$_cru_tmp/sample.txt" "$_cru_tmp/extract_zip/sample.txt"; then
+            _cru_arch_ok="${_cru_arch_ok:+$_cru_arch_ok, }zip"
+            verify_mime_use_case "Open Archive (.zip)" "$_cru_tmp/sample.zip" "application/zip" "org.gnome.FileRoller.desktop" "file-roller"
+        else
+            _cru_arch_fail="${_cru_arch_fail:+$_cru_arch_fail, }zip"
+        fi
+    else
+        _cru_arch_fail="${_cru_arch_fail:+$_cru_arch_fail, }zip(missing)"
+    fi
+
+    if command -v tar >/dev/null 2>&1; then
+        if tar -czf "$_cru_tmp/sample.tar.gz" -C "$_cru_tmp" sample.txt 2>/dev/null && \
+           tar -xzf "$_cru_tmp/sample.tar.gz" -C "$_cru_tmp/extract_tar" 2>/dev/null && \
+           cmp -s "$_cru_tmp/sample.txt" "$_cru_tmp/extract_tar/sample.txt"; then
+            _cru_arch_ok="${_cru_arch_ok:+$_cru_arch_ok, }tar.gz"
+        else
+            _cru_arch_fail="${_cru_arch_fail:+$_cru_arch_fail, }tar.gz"
+        fi
+    fi
+
+    if command -v 7z >/dev/null 2>&1; then
+        if 7z a -bd -bso0 -bsp0 "$_cru_tmp/sample.7z" "$_cru_tmp/sample.txt" >/dev/null 2>&1 && \
+           7z x -bd -bso0 -bsp0 -o"$_cru_tmp/extract_7z" "$_cru_tmp/sample.7z" >/dev/null 2>&1 && \
+           cmp -s "$_cru_tmp/sample.txt" "$_cru_tmp/extract_7z/sample.txt"; then
+            _cru_arch_ok="${_cru_arch_ok:+$_cru_arch_ok, }7z"
+        else
+            _cru_arch_fail="${_cru_arch_fail:+$_cru_arch_fail, }7z"
+        fi
+    else
+        _cru_arch_fail="${_cru_arch_fail:+$_cru_arch_fail, }7z(missing)"
+    fi
+
+    if [ -n "$_cru_arch_fail" ]; then
+        report_warn "Use case [Archive Roundtrip]: passed=[${_cru_arch_ok:-none}] failed=[$_cru_arch_fail]" \
+            "Ensure zip, unzip, tar, 7zip, unrar are installed"
+    else
+        report_pass "Use case [Archive Roundtrip]: compress + extract + byte-verify OK ($_cru_arch_ok)"
+    fi
+
+    rm -rf "$_cru_tmp"
+
+    # 7.4 Thunar polish checks (archive plugin, thumbnails, gvfs, custom actions, xfce helpers)
+    if [ -x "$SYS_PREFIX/libexec/thunar-archive-plugin/org.gnome.FileRoller.tap" ] && command -v file-roller >/dev/null 2>&1; then
+        report_pass "Thunar Archive Plugin ready (org.gnome.FileRoller.tap + file-roller)"
+    else
+        report_warn "Thunar Archive Plugin or file-roller missing" \
+            "Install thunar-archive-plugin and file-roller for right-click Extract/Compress in Thunar"
+    fi
+
+    if [ -f "$SYS_PREFIX/lib/tumbler-1/plugins/tumbler-poppler-thumbnailer.so" ]; then
+        report_pass "Thunar thumbnails ready (tumbler + PDF/image thumbnailers)"
+    else
+        report_warn "Tumbler thumbnail plugins missing" "Install tumbler for image and PDF thumbnails in Thunar"
+    fi
+
+    if command -v dpkg-query >/dev/null 2>&1 && is_pkg_installed gvfs; then
+        report_pass "GVFS installed (trash://, bookmarks, virtual filesystems in Thunar)"
+    else
+        report_warn "GVFS not installed" "Install gvfs for Trash and virtual locations in Thunar"
+    fi
+
+    if [ -r "$DOC_XDG_CONFIG_HOME/Thunar/uca.xml" ] && grep -q 'st -e' "$DOC_XDG_CONFIG_HOME/Thunar/uca.xml" 2>/dev/null; then
+        report_pass "Thunar custom actions configured (Open Terminal Here / Neovim / Copy Path)"
+    else
+        report_warn "Thunar custom actions (~/.config/Thunar/uca.xml) still default or missing" \
+            "Configure uca.xml to launch st/nvim/termux-clip cleanly"
+    fi
+
+    if [ -r "$DOC_XDG_CONFIG_HOME/xfce4/helpers.rc" ]; then
+        report_pass "XFCE helpers configured ($DOC_XDG_CONFIG_HOME/xfce4/helpers.rc)"
+    else
+        report_warn "XFCE helpers.rc missing" "Create ~/.config/xfce4/helpers.rc for exo-open compatibility"
+    fi
+
+    # 7.5 Global Dark Theme Verification (real on-disk theme & icon presence + cross-toolkit alignment)
+    _cru_gtk3="$DOC_XDG_CONFIG_HOME/gtk-3.0/settings.ini"
+    if [ -r "$_cru_gtk3" ]; then
+        _cru_theme="$(sed -n 's/^[[:space:]]*gtk-theme-name[[:space:]]*=[[:space:]]*//p' "$_cru_gtk3" | head -n 1)"
+        _cru_icon="$(sed -n 's/^[[:space:]]*gtk-icon-theme-name[[:space:]]*=[[:space:]]*//p' "$_cru_gtk3" | head -n 1)"
+        _cru_dark="$(sed -n 's/^[[:space:]]*gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*//p' "$_cru_gtk3" | head -n 1)"
+
+        if [ -n "$_cru_theme" ] && _cru_tpath="$(verify_theme_exists themes "$_cru_theme")"; then
+            if [ "$_cru_dark" = "1" ] || [ "$_cru_dark" = "true" ]; then
+                report_pass "Global dark GTK theme verified on disk: $_cru_theme ($_cru_tpath, prefer-dark=$_cru_dark)"
+            else
+                report_warn "GTK theme '$_cru_theme' exists, but gtk-application-prefer-dark-theme is not enabled"
+            fi
+        else
+            report_fail "Configured GTK theme '${_cru_theme:-unset}' not found on disk" \
+                "Install gnome-themes-extra (Adwaita-dark) and set gtk-theme-name=Adwaita-dark"
+        fi
+
+        if [ -n "$_cru_icon" ] && _cru_ipath="$(verify_theme_exists icons "$_cru_icon")"; then
+            if [ -r "$_cru_ipath/index.theme" ]; then
+                report_pass "Global dark icon theme verified on disk: $_cru_icon ($_cru_ipath)"
+            else
+                report_warn "Icon theme directory $_cru_ipath is missing index.theme"
+            fi
+        else
+            report_fail "Configured icon theme '${_cru_icon:-unset}' not found on disk" \
+                "Install papirus-icon-theme and set gtk-icon-theme-name=Papirus-Dark"
+        fi
+    fi
+
+    _cru_dark_gaps=""
+    [ -r "$DOC_XDG_CONFIG_HOME/gtk-4.0/settings.ini" ] || _cru_dark_gaps="${_cru_dark_gaps:+$_cru_dark_gaps, }gtk-4.0"
+    [ -r "$HOME/.gtkrc-2.0" ] || _cru_dark_gaps="${_cru_dark_gaps:+$_cru_dark_gaps, }gtk-2.0"
+    grep -q 'recolor.*"true"' "$DOC_XDG_CONFIG_HOME/zathura/zathurarc" 2>/dev/null || _cru_dark_gaps="${_cru_dark_gaps:+$_cru_dark_gaps, }zathura"
+    grep -q 'background.*=.*"dark"' "$DOC_XDG_CONFIG_HOME/nvim/init.lua" 2>/dev/null || _cru_dark_gaps="${_cru_dark_gaps:+$_cru_dark_gaps, }nvim"
+    grep -q -- '--force-dark-mode' "$DWM_SCRIPT_BIN" 2>/dev/null || _cru_dark_gaps="${_cru_dark_gaps:+$_cru_dark_gaps, }chromium"
+    if [ -n "$_cru_dark_gaps" ]; then
+        report_warn "Global dark theme missing alignment in: $_cru_dark_gaps"
+    else
+        report_pass "Global dark theme aligned across GTK2, GTK3, GTK4, Zathura, Neovim & Chromium"
+    fi
+
+    # 7.6 Clipboard Bridge Real Use Case (non-destructive roundtrip + nvim/tmux wiring)
+    if [ -x "$CLIPBOARD_BIN" ]; then
+        _cru_saved="$("$CLIPBOARD_BIN" paste 2>/dev/null || true)"
+        _cru_probe="termux-doctor-probe-$$"
+        if "$CLIPBOARD_BIN" copy --no-osc52 "$_cru_probe" >/dev/null 2>&1; then
+            _cru_got="$("$CLIPBOARD_BIN" paste 2>/dev/null || true)"
+            if [ "$_cru_got" = "$_cru_probe" ]; then
+                report_pass "Use case [Clipboard Bridge]: copy/paste roundtrip OK (non-blocking)"
+            else
+                report_fail "Use case [Clipboard Bridge]: roundtrip mismatch" "Run 'termux-clip status' to inspect"
+            fi
+        else
+            report_fail "Use case [Clipboard Bridge]: copy command failed"
+        fi
+        # Restore user's previous clipboard contents cleanly
+        if [ -n "$_cru_saved" ]; then
+            printf '%s' "$_cru_saved" | "$CLIPBOARD_BIN" copy --no-osc52 >/dev/null 2>&1 || :
+        else
+            "$CLIPBOARD_BIN" clear >/dev/null 2>&1 || :
+        fi
+
+        _cru_cb_wire=""
+        grep -q 'termux-clip' "$DOC_XDG_CONFIG_HOME/nvim/init.lua" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }nvim"
+        grep -q 'termux-clip' "$HOME/.tmux.conf" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }tmux"
+        if [ -n "$_cru_cb_wire" ]; then
+            report_warn "Clipboard bridge not wired into: $_cru_cb_wire"
+        else
+            report_pass "Clipboard bridge wired into Neovim (unnamedplus) and tmux"
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Summary & Main
 # ---------------------------------------------------------------------------
 print_summary() {
@@ -1450,6 +1742,7 @@ main() {
     check_live_graphics
     check_session_and_audio
     check_configs_and_display
+    check_real_use_cases
     print_summary
 
     if [ "$CNT_FAIL" -gt 0 ]; then
