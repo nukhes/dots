@@ -1,0 +1,1264 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""termux-clip: Seamless clipboard bridge between Android, Termux:X11, X11,
+and Termux CLI tools (Neovim, tmux, shells, scripts).
+
+Architecture:
+  - Event-driven X11 clipboard daemon using libX11 + libXfixes via ctypes
+    (zero polling / 0% idle CPU, zero external clipboard package dependencies).
+  - Bridges X11 CLIPBOARD <-> PRIMARY (with debounce & SHA-256 loop prevention)
+    so selecting text in st/X11 propagates to Chromium & Android automatically.
+  - Acts as a non-intrusive clipboard manager: does NOT steal CLIPBOARD from
+    live owners (preserving rich formats like HTML/images in Chromium), and
+    seamlessly takes ownership only when the previous owner exits or when
+    content is pushed via PRIMARY / CLI / Android bridge.
+  - Exposes a fast 0600 Unix domain socket ($XDG_RUNTIME_DIR/termux-clip-<N>.sock)
+    so Neovim, tmux, and Termux shells read/write in <1 ms even from outside X11.
+  - Auto-detects com.termux.api (Termux:API APK) safely without ever hanging
+    when the APK is absent or blocked on Android 10+; falls back to OSC 52
+    for terminal copy and runtime cache when X11 is stopped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# Configuration & runtime paths
+# ---------------------------------------------------------------------------
+MAX_CLIP_BYTES = int(os.environ.get("TERMUX_CLIP_MAX_BYTES", str(4 * 1024 * 1024)))
+PRIMARY_DEBOUNCE_SEC = float(os.environ.get("TERMUX_CLIP_PRIMARY_DEBOUNCE", "0.15"))
+SYNC_PRIMARY_DEFAULT = os.environ.get("TERMUX_CLIP_SYNC_PRIMARY", "1") != "0"
+API_TIMEOUT_SEC = float(os.environ.get("TERMUX_CLIP_API_TIMEOUT", "1.8"))
+INCR_CHUNK_BYTES = 131072  # 128 KiB safe X11 property chunk
+
+
+def detect_prefix() -> str:
+    prefix = os.environ.get("PREFIX", "")
+    if prefix and os.path.isdir(prefix):
+        return prefix
+    if os.path.isdir("/data/data/com.termux/files/usr"):
+        return "/data/data/com.termux/files/usr"
+    return "/usr"
+
+
+def get_runtime_dir() -> Path:
+    rdir = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or f"{detect_prefix()}/tmp"
+    p = Path(rdir)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def parse_display_num(display: Optional[str] = None) -> str:
+    d = display or os.environ.get("DISPLAY") or f":{os.environ.get('DWM_DISPLAY', '0')}"
+    if ":" in d:
+        num = d.split(":", 1)[1].split(".", 1)[0]
+        if num.isdigit():
+            return num
+    return os.environ.get("DWM_DISPLAY", "0")
+
+
+def socket_path_for(display: Optional[str] = None) -> Path:
+    return get_runtime_dir() / f"termux-clip-{parse_display_num(display)}.sock"
+
+
+def cache_path() -> Path:
+    return get_runtime_dir() / "termux-clip.cache"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_cache() -> bytes:
+    p = cache_path()
+    try:
+        return p.read_bytes()
+    except OSError:
+        return b""
+
+
+def write_cache(data: bytes) -> None:
+    p = cache_path()
+    tmp = p.with_suffix(f".tmp.{os.getpid()}")
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(p))
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Termux:API safe probe & circuit breaker (never hangs if APK is missing)
+# ---------------------------------------------------------------------------
+class TermuxAPIBridge:
+    """Safely interfaces with termux-clipboard-get/set when com.termux.api APK
+    is actually installed and responsive. Uses a circuit breaker so missing or
+    Android-blocked Termux:API never stalls interactive callers."""
+
+    def __init__(self) -> None:
+        self._get_bin = shutil.which("termux-clipboard-get")
+        self._set_bin = shutil.which("termux-clipboard-set")
+        self._apk_installed: Optional[bool] = None
+        self._disabled_until: float = 0.0
+        self._consecutive_failures: int = 0
+        self._last_error: str = ""
+
+    def apk_installed(self) -> bool:
+        if self._apk_installed is not None:
+            return self._apk_installed
+        if not (self._get_bin and self._set_bin):
+            self._apk_installed = False
+            self._last_error = "termux-api CLI not installed"
+            return False
+        cmd_bin = shutil.which("cmd")
+        if cmd_bin:
+            try:
+                res = subprocess.run(
+                    [cmd_bin, "package", "path", "com.termux.api"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                    check=False,
+                )
+                out = res.stdout.decode("utf-8", "ignore").strip()
+                if out.startswith("package:"):
+                    self._apk_installed = True
+                    return True
+                # If `cmd package path` worked for com.termux.x11 or returned rc=0/1 empty,
+                # com.termux.api APK is genuinely absent.
+                self._apk_installed = False
+                self._last_error = "com.termux.api APK not installed"
+                return False
+            except Exception:
+                pass
+        # Unable to determine via `cmd`; allow cautious lazy probe
+        self._apk_installed = True
+        return True
+
+    def is_available(self) -> bool:
+        if not self.apk_installed():
+            return False
+        return time.monotonic() >= self._disabled_until
+
+    def status_summary(self) -> str:
+        if not self.apk_installed():
+            return f"unavailable ({self._last_error or 'APK not installed'})"
+        if time.monotonic() < self._disabled_until:
+            return f"cooldown ({self._last_error or 'recent timeout'})"
+        return "available"
+
+    def _record_failure(self, reason: str) -> None:
+        self._consecutive_failures += 1
+        self._last_error = reason
+        # Exponential backoff: 30s, 120s, 300s
+        backoff = min(300.0, 30.0 * (2 ** min(self._consecutive_failures - 1, 3)))
+        self._disabled_until = time.monotonic() + backoff
+
+    def _record_success(self) -> None:
+        self._consecutive_failures = 0
+        self._last_error = ""
+        self._disabled_until = 0.0
+
+    def get(self) -> Optional[bytes]:
+        if not self.is_available() or not self._get_bin:
+            return None
+        try:
+            res = subprocess.run(
+                [self._get_bin],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=API_TIMEOUT_SEC,
+                check=False,
+            )
+            if res.returncode == 0:
+                self._record_success()
+                return res.stdout[:MAX_CLIP_BYTES]
+            self._record_failure(f"exit {res.returncode}")
+        except subprocess.TimeoutExpired:
+            self._record_failure("timeout")
+        except OSError as exc:
+            self._record_failure(str(exc))
+        return None
+
+    def set(self, data: bytes) -> bool:
+        if not self.is_available() or not self._set_bin:
+            return False
+        try:
+            res = subprocess.run(
+                [self._set_bin],
+                input=data[:MAX_CLIP_BYTES],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=API_TIMEOUT_SEC,
+                check=False,
+            )
+            if res.returncode == 0:
+                self._record_success()
+                return True
+            self._record_failure(f"exit {res.returncode}")
+        except subprocess.TimeoutExpired:
+            self._record_failure("timeout")
+        except OSError as exc:
+            self._record_failure(str(exc))
+        return False
+
+
+# ---------------------------------------------------------------------------
+# OSC 52 terminal copy (works in Termux app & SSH without X11 or Termux:API)
+# ---------------------------------------------------------------------------
+def try_osc52_copy(data: bytes) -> bool:
+    """Emit OSC 52 sequence to controlling terminal so Termux app / terminal
+    emulators update the host/Android clipboard directly."""
+    if len(data) > 74994:  # Standard safe OSC 52 payload (~100 KB base64)
+        return False
+    tty_fd = None
+    try:
+        tty_fd = os.open("/dev/tty", os.O_WRONLY | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        b64 = base64.b64encode(data).decode("ascii")
+        if os.environ.get("TMUX"):
+            seq = f"\033Ptmux;\033\033]52;c;{b64}\007\033\\".encode("ascii")
+        else:
+            seq = f"\033]52;c;{b64}\007".encode("ascii")
+        os.write(tty_fd, seq)
+        return True
+    except OSError:
+        return False
+    finally:
+        if tty_fd is not None:
+            try:
+                os.close(tty_fd)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# X11 + XFixes ctypes bindings (verified against PREFIX/include/X11 headers)
+# ---------------------------------------------------------------------------
+c_ulong = ctypes.c_ulong
+c_long = ctypes.c_long
+c_int = ctypes.c_int
+c_uint = ctypes.c_uint
+c_void_p = ctypes.c_void_p
+c_char_p = ctypes.c_char_p
+c_ubyte = ctypes.c_ubyte
+
+# Standard X11 constants (X.h / Xatom.h / xfixeswire.h)
+NONE = 0
+CURRENT_TIME = 0
+ANY_PROPERTY_TYPE = 0
+PROP_MODE_REPLACE = 0
+PROPERTY_NEW_VALUE = 0
+PROPERTY_DELETE = 1
+PROPERTY_CHANGE_MASK = 1 << 22
+
+PROPERTY_NOTIFY = 28
+SELECTION_CLEAR = 29
+SELECTION_REQUEST = 30
+SELECTION_NOTIFY = 31
+
+XA_PRIMARY = 1
+XA_ATOM = 4
+XA_STRING = 31
+
+XFIXES_SELECTION_NOTIFY = 0
+XFIXES_SET_SELECTION_OWNER_NOTIFY = 0
+XFIXES_SELECTION_WINDOW_DESTROY_NOTIFY = 1
+XFIXES_SELECTION_CLIENT_CLOSE_NOTIFY = 2
+XFIXES_ALL_SELECTION_MASK = (1 << 0) | (1 << 1) | (1 << 2)
+
+
+class XPropertyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("display", c_void_p),
+        ("window", c_ulong),
+        ("atom", c_ulong),
+        ("time", c_ulong),
+        ("state", c_int),
+    ]
+
+
+class XSelectionClearEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("display", c_void_p),
+        ("window", c_ulong),
+        ("selection", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
+class XSelectionRequestEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("display", c_void_p),
+        ("owner", c_ulong),
+        ("requestor", c_ulong),
+        ("selection", c_ulong),
+        ("target", c_ulong),
+        ("property", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
+class XSelectionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("display", c_void_p),
+        ("requestor", c_ulong),
+        ("selection", c_ulong),
+        ("target", c_ulong),
+        ("property", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
+class XFixesSelectionNotifyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("display", c_void_p),
+        ("window", c_ulong),
+        ("subtype", c_int),
+        ("owner", c_ulong),
+        ("selection", c_ulong),
+        ("timestamp", c_ulong),
+        ("selection_timestamp", c_ulong),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", c_int),
+        ("xproperty", XPropertyEvent),
+        ("xselectionclear", XSelectionClearEvent),
+        ("xselectionrequest", XSelectionRequestEvent),
+        ("xselection", XSelectionEvent),
+        ("xfixes_selection", XFixesSelectionNotifyEvent),
+        ("pad", c_long * 24),
+    ]
+
+
+def _load_cdll(*names: str) -> ctypes.CDLL:
+    last_err: Optional[OSError] = None
+    for name in names:
+        try:
+            return ctypes.CDLL(name)
+        except OSError as exc:
+            last_err = exc
+    raise RuntimeError(f"failed to load shared library {names}: {last_err}")
+
+
+class X11ClipboardClient:
+    """Low-level X11 + XFixes selection client with UTF8_STRING & INCR support."""
+
+    def __init__(self, display: Optional[str] = None, retries: int = 10) -> None:
+        self.x11 = _load_cdll("libX11.so.6", "libX11.so")
+        self.xfixes = _load_cdll("libXfixes.so.3", "libXfixes.so")
+        self._bind_functions()
+
+        # Non-fatal X error handler (e.g., BadWindow when a requestor closes early)
+        err_cb = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)
+        self._err_handler = err_cb(lambda _dpy, _ev: 0)
+        self.x11.XSetErrorHandler(self._err_handler)
+
+        io_cb = ctypes.CFUNCTYPE(c_int, c_void_p)
+        self._io_handler = io_cb(lambda _dpy: os._exit(0))
+        self.x11.XSetIOErrorHandler(self._io_handler)
+
+        disp_bytes = display.encode("utf-8") if display else None
+        self.dpy: Optional[int] = None
+        for attempt in range(max(1, retries)):
+            self.dpy = self.x11.XOpenDisplay(disp_bytes)
+            if self.dpy:
+                break
+            if attempt + 1 < retries:
+                time.sleep(0.2)
+
+        if not self.dpy:
+            target = display or os.environ.get("DISPLAY", "<unset>")
+            raise RuntimeError(f"cannot open X11 display: {target}")
+
+        screen = self.x11.XDefaultScreen(self.dpy)
+        self.root = self.x11.XRootWindow(self.dpy, screen)
+        self.win = self.x11.XCreateSimpleWindow(
+            self.dpy, self.root, 0, 0, 1, 1, 0, 0, 0
+        )
+        self.x11.XSelectInput(self.dpy, self.win, PROPERTY_CHANGE_MASK)
+
+        # Intern standard ICCCM & EWMH clipboard atoms
+        self.ATOM_CLIPBOARD = self.intern("CLIPBOARD")
+        self.ATOM_PRIMARY = XA_PRIMARY
+        self.ATOM_TARGETS = self.intern("TARGETS")
+        self.ATOM_TIMESTAMP = self.intern("TIMESTAMP")
+        self.ATOM_UTF8_STRING = self.intern("UTF8_STRING")
+        self.ATOM_TEXT = self.intern("TEXT")
+        self.ATOM_TEXT_PLAIN = self.intern("text/plain")
+        self.ATOM_TEXT_PLAIN_UTF8 = self.intern("text/plain;charset=utf-8")
+        self.ATOM_INCR = self.intern("INCR")
+        self.ATOM_CLIP_PROP = self.intern("TERMUX_CLIP_DATA")
+
+        self.supported_text_targets = (
+            self.ATOM_UTF8_STRING,
+            self.ATOM_TEXT_PLAIN_UTF8,
+            self.ATOM_TEXT_PLAIN,
+            self.ATOM_TEXT,
+            XA_STRING,
+        )
+        self.supported_targets = (
+            self.ATOM_TARGETS,
+            self.ATOM_TIMESTAMP,
+        ) + self.supported_text_targets
+
+        # Query XFixes extension
+        ev_base = c_int(0)
+        err_base = c_int(0)
+        self.has_xfixes = bool(
+            self.xfixes.XFixesQueryExtension(
+                self.dpy, ctypes.byref(ev_base), ctypes.byref(err_base)
+            )
+        )
+        self.xfixes_event_base = ev_base.value
+        self.x11.XFlush(self.dpy)
+
+    def _bind_functions(self) -> None:
+        x = self.x11
+        x.XOpenDisplay.argtypes = [c_char_p]
+        x.XOpenDisplay.restype = c_void_p
+        x.XCloseDisplay.argtypes = [c_void_p]
+        x.XCloseDisplay.restype = c_int
+        x.XDefaultScreen.argtypes = [c_void_p]
+        x.XDefaultScreen.restype = c_int
+        x.XRootWindow.argtypes = [c_void_p, c_int]
+        x.XRootWindow.restype = c_ulong
+        x.XCreateSimpleWindow.argtypes = [
+            c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong
+        ]
+        x.XCreateSimpleWindow.restype = c_ulong
+        x.XDestroyWindow.argtypes = [c_void_p, c_ulong]
+        x.XDestroyWindow.restype = c_int
+        x.XSelectInput.argtypes = [c_void_p, c_ulong, c_long]
+        x.XSelectInput.restype = c_int
+        x.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+        x.XInternAtom.restype = c_ulong
+        x.XSetSelectionOwner.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong]
+        x.XSetSelectionOwner.restype = c_int
+        x.XGetSelectionOwner.argtypes = [c_void_p, c_ulong]
+        x.XGetSelectionOwner.restype = c_ulong
+        x.XConvertSelection.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong]
+        x.XConvertSelection.restype = c_int
+        x.XGetWindowProperty.argtypes = [
+            c_void_p, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong,
+            ctypes.POINTER(c_ulong), ctypes.POINTER(c_int),
+            ctypes.POINTER(c_ulong), ctypes.POINTER(c_ulong),
+            ctypes.POINTER(c_void_p),
+        ]
+        x.XGetWindowProperty.restype = c_int
+        x.XChangeProperty.argtypes = [
+            c_void_p, c_ulong, c_ulong, c_ulong, c_int, c_int, c_void_p, c_int
+        ]
+        x.XChangeProperty.restype = c_int
+        x.XDeleteProperty.argtypes = [c_void_p, c_ulong, c_ulong]
+        x.XDeleteProperty.restype = c_int
+        x.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, ctypes.POINTER(XEvent)]
+        x.XSendEvent.restype = c_int
+        x.XNextEvent.argtypes = [c_void_p, ctypes.POINTER(XEvent)]
+        x.XNextEvent.restype = c_int
+        x.XPending.argtypes = [c_void_p]
+        x.XPending.restype = c_int
+        x.XConnectionNumber.argtypes = [c_void_p]
+        x.XConnectionNumber.restype = c_int
+        x.XFlush.argtypes = [c_void_p]
+        x.XFlush.restype = c_int
+        x.XFree.argtypes = [c_void_p]
+        x.XFree.restype = c_int
+        x.XSetErrorHandler.argtypes = [c_void_p]
+        x.XSetErrorHandler.restype = c_void_p
+        x.XSetIOErrorHandler.argtypes = [c_void_p]
+        x.XSetIOErrorHandler.restype = c_void_p
+
+        xf = self.xfixes
+        xf.XFixesQueryExtension.argtypes = [c_void_p, ctypes.POINTER(c_int), ctypes.POINTER(c_int)]
+        xf.XFixesQueryExtension.restype = c_int
+        xf.XFixesSelectSelectionInput.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong]
+        xf.XFixesSelectSelectionInput.restype = None
+
+    def intern(self, name: str) -> int:
+        return int(self.x11.XInternAtom(self.dpy, name.encode("ascii"), 0))
+
+    def fileno(self) -> int:
+        return int(self.x11.XConnectionNumber(self.dpy))
+
+    def subscribe_selection(self, selection: int) -> None:
+        if self.has_xfixes:
+            self.xfixes.XFixesSelectSelectionInput(
+                self.dpy, self.win, selection, XFIXES_ALL_SELECTION_MASK
+            )
+            self.x11.XFlush(self.dpy)
+
+    def get_owner(self, selection: int) -> int:
+        return int(self.x11.XGetSelectionOwner(self.dpy, selection))
+
+    def set_owner(self, selection: int, win: Optional[int] = None) -> None:
+        target_win = self.win if win is None else win
+        self.x11.XSetSelectionOwner(self.dpy, selection, target_win, CURRENT_TIME)
+        self.x11.XFlush(self.dpy)
+
+    def _read_property_bytes(self, prop: int, delete: bool = True) -> tuple[int, bytes]:
+        actual_type = c_ulong(0)
+        actual_format = c_int(0)
+        nitems = c_ulong(0)
+        bytes_after = c_ulong(0)
+        data_ptr = c_void_p(0)
+
+        max_words = max(1, MAX_CLIP_BYTES // 4)
+        rc = self.x11.XGetWindowProperty(
+            self.dpy,
+            self.win,
+            prop,
+            0,
+            max_words,
+            1 if delete else 0,
+            ANY_PROPERTY_TYPE,
+            ctypes.byref(actual_type),
+            ctypes.byref(actual_format),
+            ctypes.byref(nitems),
+            ctypes.byref(bytes_after),
+            ctypes.byref(data_ptr),
+        )
+        if rc != 0 or not data_ptr.value:
+            return int(actual_type.value), b""
+
+        try:
+            fmt = actual_format.value
+            count = nitems.value
+            if fmt == 8:
+                raw = ctypes.string_at(data_ptr.value, min(count, MAX_CLIP_BYTES))
+            elif fmt == 16:
+                raw = ctypes.string_at(data_ptr.value, min(count * 2, MAX_CLIP_BYTES))
+            elif fmt == 32:
+                # On 64-bit Xlib, format=32 items are stored as unsigned long
+                raw = ctypes.string_at(
+                    data_ptr.value,
+                    min(count * ctypes.sizeof(c_ulong), MAX_CLIP_BYTES),
+                )
+            else:
+                raw = b""
+            return int(actual_type.value), raw
+        finally:
+            self.x11.XFree(data_ptr)
+
+    def read_selection(
+        self,
+        selection: int,
+        timeout: float = 0.8,
+        on_selection_request=None,
+    ) -> Optional[bytes]:
+        """Synchronously request selection text (UTF8_STRING -> XA_STRING),
+        supporting INCR transfers and answering any interleaved SelectionRequests."""
+        owner = self.get_owner(selection)
+        if owner == NONE or owner == self.win:
+            return None
+
+        for target in (self.ATOM_UTF8_STRING, XA_STRING):
+            self.x11.XDeleteProperty(self.dpy, self.win, self.ATOM_CLIP_PROP)
+            self.x11.XConvertSelection(
+                self.dpy, selection, target, self.ATOM_CLIP_PROP, self.win, CURRENT_TIME
+            )
+            self.x11.XFlush(self.dpy)
+
+            deadline = time.monotonic() + timeout
+            got_notify = False
+            incr_mode = False
+            incr_chunks: list[bytes] = []
+            incr_total = 0
+
+            while time.monotonic() < deadline:
+                if self.x11.XPending(self.dpy) == 0:
+                    rem = max(0.0, deadline - time.monotonic())
+                    if rem <= 0:
+                        break
+                    r, _, _ = select.select([self.fileno()], [], [], min(rem, 0.1))
+                    if not r:
+                        continue
+
+                ev = XEvent()
+                self.x11.XNextEvent(self.dpy, ctypes.byref(ev))
+
+                if ev.type == SELECTION_REQUEST and on_selection_request is not None:
+                    on_selection_request(ev.xselectionrequest)
+                    continue
+
+                if not incr_mode and ev.type == SELECTION_NOTIFY:
+                    xs = ev.xselection
+                    if xs.selection != selection:
+                        continue
+                    got_notify = True
+                    if xs.property == NONE:
+                        break  # Try next target (e.g., XA_STRING)
+                    prop_type, raw = self._read_property_bytes(xs.property, delete=True)
+                    if prop_type == self.ATOM_INCR:
+                        incr_mode = True
+                        deadline = time.monotonic() + max(timeout, 2.0)
+                        continue
+                    return raw
+
+                if incr_mode and ev.type == PROPERTY_NOTIFY:
+                    xp = ev.xproperty
+                    if xp.atom == self.ATOM_CLIP_PROP and xp.state == PROPERTY_NEW_VALUE:
+                        _, chunk = self._read_property_bytes(self.ATOM_CLIP_PROP, delete=True)
+                        if not chunk:
+                            return b"".join(incr_chunks)
+                        if incr_total + len(chunk) <= MAX_CLIP_BYTES:
+                            incr_chunks.append(chunk)
+                            incr_total += len(chunk)
+                        deadline = time.monotonic() + 1.0
+
+            if incr_mode and incr_chunks:
+                return b"".join(incr_chunks)
+            if not got_notify:
+                # Owner didn't respond within timeout; don't stall on second target
+                return None
+
+        return None
+
+    def answer_selection_request(
+        self, req: XSelectionRequestEvent, data: bytes, owner_ts: int
+    ) -> None:
+        prop = req.property if req.property != NONE else req.target
+        reply = XEvent()
+        xs = reply.xselection
+        xs.type = SELECTION_NOTIFY
+        xs.display = self.dpy
+        xs.requestor = req.requestor
+        xs.selection = req.selection
+        xs.target = req.target
+        xs.time = req.time
+        xs.property = NONE
+
+        if req.target == self.ATOM_TARGETS:
+            arr = (c_ulong * len(self.supported_targets))(*self.supported_targets)
+            self.x11.XChangeProperty(
+                self.dpy,
+                req.requestor,
+                prop,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                ctypes.byref(arr),
+                len(self.supported_targets),
+            )
+            xs.property = prop
+        elif req.target == self.ATOM_TIMESTAMP:
+            ts = c_ulong(owner_ts)
+            self.x11.XChangeProperty(
+                self.dpy,
+                req.requestor,
+                prop,
+                self.intern("INTEGER"),
+                32,
+                PROP_MODE_REPLACE,
+                ctypes.byref(ts),
+                1,
+            )
+            xs.property = prop
+        elif req.target in self.supported_text_targets:
+            payload = data[:MAX_CLIP_BYTES]
+            if req.target == XA_STRING:
+                # XA_STRING is Latin-1; degrade non-Latin-1 cleanly
+                payload = payload.decode("utf-8", "replace").encode("latin-1", "replace")
+            buf = (c_ubyte * max(1, len(payload)))()
+            if payload:
+                ctypes.memmove(buf, payload, len(payload))
+            self.x11.XChangeProperty(
+                self.dpy,
+                req.requestor,
+                prop,
+                req.target,
+                8,
+                PROP_MODE_REPLACE,
+                buf,
+                len(payload),
+            )
+            xs.property = prop
+
+        self.x11.XSendEvent(self.dpy, req.requestor, 0, 0, ctypes.byref(reply))
+        self.x11.XFlush(self.dpy)
+
+    def close(self) -> None:
+        if self.dpy:
+            try:
+                self.x11.XDestroyWindow(self.dpy, self.win)
+                self.x11.XCloseDisplay(self.dpy)
+            except Exception:
+                pass
+            self.dpy = None
+
+
+# ---------------------------------------------------------------------------
+# IPC Wire Protocol (length-prefixed framing over 0600 Unix socket)
+# ---------------------------------------------------------------------------
+# Request:  4-byte big-endian length + cmd_byte (b'G', b'S', b'P', b'C') + payload
+# Response: 4-byte big-endian length + status_byte (b'O' or b'E') + payload
+def _recv_exact(conn: socket.socket, n: int) -> Optional[bytes]:
+    chunks = []
+    rem = n
+    while rem > 0:
+        part = conn.recv(rem)
+        if not part:
+            return None
+        chunks.append(part)
+        rem -= len(part)
+    return b"".join(chunks)
+
+
+def ipc_send_msg(conn: socket.socket, code: bytes, payload: bytes = b"") -> None:
+    body = code[:1] + payload
+    conn.sendall(struct.pack("!I", len(body)) + body)
+
+
+def ipc_recv_msg(conn: socket.socket, max_len: int = MAX_CLIP_BYTES + 64) -> Optional[tuple[bytes, bytes]]:
+    hdr = _recv_exact(conn, 4)
+    if not hdr:
+        return None
+    (length,) = struct.unpack("!I", hdr)
+    if length < 1 or length > max_len:
+        return None
+    body = _recv_exact(conn, length)
+    if not body:
+        return None
+    return body[:1], body[1:]
+
+
+def ipc_request(sock_path: Path, code: bytes, payload: bytes = b"", timeout: float = 1.5) -> Optional[tuple[bytes, bytes]]:
+    if not sock_path.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_path))
+        ipc_send_msg(s, code, payload)
+        return ipc_recv_msg(s)
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Event-Driven Bridge Daemon
+# ---------------------------------------------------------------------------
+class ClipboardBridgeDaemon:
+    def __init__(self, display: Optional[str], sync_primary: bool = True) -> None:
+        self.display_str = display or os.environ.get("DISPLAY") or f":{os.environ.get('DWM_DISPLAY', '0')}"
+        self.sync_primary = sync_primary
+        self.sock_path = socket_path_for(self.display_str)
+        self.x11 = X11ClipboardClient(self.display_str, retries=15)
+        self.api = TermuxAPIBridge()
+
+        self.running = True
+        self.started_at = time.time()
+        self.owner_ts = int(time.time() * 1000) & 0xFFFFFFFF
+
+        self.buffer: bytes = b""
+        self.buffer_hash: str = ""
+        self.last_source: str = "init"
+        self.sync_count: int = 0
+
+        # Debounced pending PRIMARY read (avoids flooding CLIPBOARD mid-drag)
+        self._pending_primary_at: Optional[float] = None
+        self._pending_clipboard_read: bool = False
+
+        self.server_sock = self._create_ipc_server()
+
+    def _create_ipc_server(self) -> socket.socket:
+        try:
+            self.sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        old_umask = os.umask(0o077)
+        try:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(self.sock_path))
+            os.chmod(str(self.sock_path), 0o600)
+            srv.listen(16)
+            srv.setblocking(False)
+            return srv
+        finally:
+            os.umask(old_umask)
+
+    def _update_buffer(
+        self,
+        data: bytes,
+        source: str,
+        claim_clipboard: bool = False,
+        claim_primary: bool = False,
+        push_api: bool = True,
+    ) -> bool:
+        data = data[:MAX_CLIP_BYTES]
+        h = sha256_bytes(data)
+        changed = h != self.buffer_hash
+
+        if changed:
+            self.buffer = data
+            self.buffer_hash = h
+            self.last_source = source
+            self.sync_count += 1
+            self.owner_ts = int(time.time() * 1000) & 0xFFFFFFFF
+            write_cache(data)
+
+        if claim_clipboard and (changed or self.x11.get_owner(self.x11.ATOM_CLIPBOARD) != self.x11.win):
+            self.x11.set_owner(self.x11.ATOM_CLIPBOARD)
+        if claim_primary and self.sync_primary and (
+            changed or self.x11.get_owner(self.x11.ATOM_PRIMARY) != self.x11.win
+        ):
+            self.x11.set_owner(self.x11.ATOM_PRIMARY)
+
+        if changed and push_api and self.api.is_available():
+            self.api.set(data)
+
+        return changed
+
+    def _bootstrap_initial_content(self) -> None:
+        # 1. If X11 CLIPBOARD already has an owner (e.g., Termux:X11 with Android content), read it
+        initial = self.x11.read_selection(self.x11.ATOM_CLIPBOARD, timeout=0.4)
+        if initial:
+            self._update_buffer(
+                initial, source="x11-init", claim_clipboard=False, claim_primary=True, push_api=False
+            )
+            return
+        # 2. Otherwise check Termux:API if installed & healthy
+        if self.api.is_available():
+            api_data = self.api.get()
+            if api_data:
+                self._update_buffer(
+                    api_data, source="android-api-init", claim_clipboard=True, claim_primary=True, push_api=False
+                )
+                return
+        # 3. Otherwise restore runtime cache so cross-session clipboard persists cleanly
+        cached = read_cache()
+        if cached:
+            self._update_buffer(
+                cached, source="cache-init", claim_clipboard=True, claim_primary=True, push_api=False
+            )
+
+    def _on_selection_request(self, req: XSelectionRequestEvent) -> None:
+        self.x11.answer_selection_request(req, self.buffer, self.owner_ts)
+
+    def _handle_xfixes_selection(self, xfev: XFixesSelectionNotifyEvent) -> None:
+        sel = xfev.selection
+        subtype = xfev.subtype
+        owner = xfev.owner
+
+        if owner == self.x11.win:
+            return
+
+        if subtype in (XFIXES_SELECTION_WINDOW_DESTROY_NOTIFY, XFIXES_SELECTION_CLIENT_CLOSE_NOTIFY) or owner == NONE:
+            # Previous owner died/released: preserve clipboard gracefully!
+            if self.buffer:
+                if sel == self.x11.ATOM_CLIPBOARD:
+                    self.x11.set_owner(self.x11.ATOM_CLIPBOARD)
+                elif sel == self.x11.ATOM_PRIMARY and self.sync_primary:
+                    self.x11.set_owner(self.x11.ATOM_PRIMARY)
+            return
+
+        if subtype == XFIXES_SET_SELECTION_OWNER_NOTIFY:
+            if sel == self.x11.ATOM_CLIPBOARD:
+                self._pending_clipboard_read = True
+            elif sel == self.x11.ATOM_PRIMARY and self.sync_primary:
+                self._pending_primary_at = time.monotonic() + PRIMARY_DEBOUNCE_SEC
+
+    def _process_pending_reads(self) -> None:
+        if self._pending_clipboard_read:
+            self._pending_clipboard_read = False
+            data = self.x11.read_selection(
+                self.x11.ATOM_CLIPBOARD,
+                timeout=0.5,
+                on_selection_request=self._on_selection_request,
+            )
+            if data is not None and len(data) > 0:
+                # Keep current CLIPBOARD owner intact (preserves rich formats in Chromium/Termux:X11),
+                # cache content, and mirror into PRIMARY so middle-click / Shift+Insert works too.
+                self._update_buffer(
+                    data,
+                    source="x11-clipboard",
+                    claim_clipboard=False,
+                    claim_primary=True,
+                    push_api=True,
+                )
+
+        if self._pending_primary_at is not None and time.monotonic() >= self._pending_primary_at:
+            self._pending_primary_at = None
+            data = self.x11.read_selection(
+                self.x11.ATOM_PRIMARY,
+                timeout=0.4,
+                on_selection_request=self._on_selection_request,
+            )
+            if data is not None and len(data) > 0:
+                # Propagate PRIMARY (e.g. st mouse selection) to CLIPBOARD -> Termux:X11 -> Android
+                self._update_buffer(
+                    data,
+                    source="x11-primary",
+                    claim_clipboard=True,
+                    claim_primary=False,
+                    push_api=True,
+                )
+
+    def _handle_ipc_client(self, conn: socket.socket) -> None:
+        conn.settimeout(1.0)
+        try:
+            msg = ipc_recv_msg(conn)
+            if msg is None:
+                return
+            code, payload = msg
+
+            if code == b"G":
+                # Pull freshest CLIPBOARD if owned by another client (e.g., Termux:X11 / Chromium)
+                owner = self.x11.get_owner(self.x11.ATOM_CLIPBOARD)
+                if owner != NONE and owner != self.x11.win:
+                    fresh = self.x11.read_selection(
+                        self.x11.ATOM_CLIPBOARD,
+                        timeout=0.5,
+                        on_selection_request=self._on_selection_request,
+                    )
+                    if fresh is not None:
+                        self._update_buffer(
+                            fresh,
+                            source="x11-clipboard-pull",
+                            claim_clipboard=False,
+                            claim_primary=True,
+                            push_api=False,
+                        )
+                ipc_send_msg(conn, b"O", self.buffer)
+
+            elif code == b"S":
+                self._update_buffer(
+                    payload,
+                    source="cli-ipc",
+                    claim_clipboard=True,
+                    claim_primary=True,
+                    push_api=True,
+                )
+                ipc_send_msg(conn, b"O", b"")
+
+            elif code == b"C":
+                self.buffer = b""
+                self.buffer_hash = ""
+                self.last_source = "cleared"
+                write_cache(b"")
+                self.x11.set_owner(self.x11.ATOM_CLIPBOARD, NONE)
+                if self.sync_primary:
+                    self.x11.set_owner(self.x11.ATOM_PRIMARY, NONE)
+                ipc_send_msg(conn, b"O", b"")
+
+            elif code == b"P":
+                info = {
+                    "pid": os.getpid(),
+                    "display": self.display_str,
+                    "socket": str(self.sock_path),
+                    "xfixes": self.x11.has_xfixes,
+                    "sync_primary": self.sync_primary,
+                    "buffer_bytes": len(self.buffer),
+                    "buffer_sha256": self.buffer_hash[:12] if self.buffer_hash else "",
+                    "last_source": self.last_source,
+                    "sync_count": self.sync_count,
+                    "clipboard_owner": self.x11.get_owner(self.x11.ATOM_CLIPBOARD),
+                    "self_window": self.x11.win,
+                    "termux_api": self.api.status_summary(),
+                    "uptime_sec": round(time.time() - self.started_at, 1),
+                }
+                ipc_send_msg(conn, b"O", json.dumps(info).encode("utf-8"))
+            else:
+                ipc_send_msg(conn, b"E", b"unknown command")
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _drain_x11_events(self) -> None:
+        xf_sel_type = self.x11.xfixes_event_base + XFIXES_SELECTION_NOTIFY
+        while self.x11.x11.XPending(self.x11.dpy) > 0:
+            ev = XEvent()
+            self.x11.x11.XNextEvent(self.x11.dpy, ctypes.byref(ev))
+            if ev.type == SELECTION_REQUEST:
+                self._on_selection_request(ev.xselectionrequest)
+            elif ev.type == SELECTION_CLEAR:
+                pass  # XFixes notifies us cleanly with the new owner
+            elif self.x11.has_xfixes and ev.type == xf_sel_type:
+                self._handle_xfixes_selection(ev.xfixes_selection)
+
+    def run(self) -> None:
+        def _stop(_sig, _frame) -> None:
+            self.running = False
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGHUP, _stop)
+
+        self.x11.subscribe_selection(self.x11.ATOM_CLIPBOARD)
+        if self.sync_primary:
+            self.x11.subscribe_selection(self.x11.ATOM_PRIMARY)
+
+        self._bootstrap_initial_content()
+
+        x11_fd = self.x11.fileno()
+        srv_fd = self.server_sock.fileno()
+
+        try:
+            while self.running:
+                self._drain_x11_events()
+                self._process_pending_reads()
+
+                timeout: Optional[float] = None
+                if self._pending_primary_at is not None:
+                    timeout = max(0.01, self._pending_primary_at - time.monotonic())
+
+                try:
+                    ready, _, _ = select.select([x11_fd, srv_fd], [], [], timeout)
+                except InterruptedError:
+                    continue
+
+                if x11_fd in ready:
+                    self._drain_x11_events()
+                if srv_fd in ready:
+                    while True:
+                        try:
+                            conn, _ = self.server_sock.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        self._handle_ipc_client(conn)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        try:
+            self.server_sock.close()
+        except OSError:
+            pass
+        try:
+            self.sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.x11.close()
+
+
+# ---------------------------------------------------------------------------
+# CLI subcommands (copy, paste, daemon, status, clear)
+# ---------------------------------------------------------------------------
+def cmd_copy(args: argparse.Namespace) -> int:
+    if args.text:
+        data = " ".join(args.text).encode("utf-8")
+    else:
+        data = sys.stdin.buffer.read(MAX_CLIP_BYTES)
+
+    sock = socket_path_for(args.display)
+    res = ipc_request(sock, b"S", data, timeout=1.5)
+    if res is not None and res[0] == b"O":
+        return 0
+
+    # Fallback when daemon is not running: update cache + Termux:API (if healthy) + OSC 52
+    write_cache(data)
+    api = TermuxAPIBridge()
+    api_ok = api.set(data) if api.is_available() else False
+    osc_ok = False
+    if not args.no_osc52 and not api_ok:
+        osc_ok = try_osc52_copy(data)
+
+    # Always succeed once cached locally so nvim/tmux never surface noisy errors
+    _ = osc_ok
+    return 0
+
+
+def cmd_paste(args: argparse.Namespace) -> int:
+    sock = socket_path_for(args.display)
+    res = ipc_request(sock, b"G", b"", timeout=1.5)
+    if res is not None and res[0] == b"O":
+        sys.stdout.buffer.write(res[1])
+        sys.stdout.buffer.flush()
+        return 0
+
+    # Fallback 1: Direct one-shot X11 CLIPBOARD read if display socket is active
+    disp = args.display or os.environ.get("DISPLAY") or f":{os.environ.get('DWM_DISPLAY', '0')}"
+    x_sock = Path(os.environ.get("TMPDIR", f"{detect_prefix()}/tmp")) / ".X11-unix" / f"X{parse_display_num(disp)}"
+    if x_sock.exists():
+        try:
+            client = X11ClipboardClient(disp, retries=1)
+            try:
+                data = client.read_selection(client.ATOM_CLIPBOARD, timeout=0.5)
+                if data is not None:
+                    write_cache(data)
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                    return 0
+            finally:
+                client.close()
+        except Exception:
+            pass
+
+    # Fallback 2: Termux:API if APK installed & responsive
+    api = TermuxAPIBridge()
+    if api.is_available():
+        api_data = api.get()
+        if api_data is not None:
+            write_cache(api_data)
+            sys.stdout.buffer.write(api_data)
+            sys.stdout.buffer.flush()
+            return 0
+
+    # Fallback 3: Persistent runtime cache
+    cached = read_cache()
+    if cached:
+        sys.stdout.buffer.write(cached)
+        sys.stdout.buffer.flush()
+    return 0
+
+
+def cmd_clear(args: argparse.Namespace) -> int:
+    sock = socket_path_for(args.display)
+    ipc_request(sock, b"C", b"", timeout=1.0)
+    write_cache(b"")
+    api = TermuxAPIBridge()
+    if api.is_available():
+        api.set(b"")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    sock = socket_path_for(args.display)
+    res = ipc_request(sock, b"P", b"", timeout=1.0)
+    if res is not None and res[0] == b"O":
+        info = json.loads(res[1].decode("utf-8"))
+        if args.json:
+            print(json.dumps(info, indent=2))
+            return 0
+        print(f"Daemon:      running (pid {info['pid']}, uptime {info['uptime_sec']}s)")
+        print(f"Display:     {info['display']} (XFixes: {'yes' if info['xfixes'] else 'no'}, PRIMARY sync: {'on' if info['sync_primary'] else 'off'})")
+        print(f"IPC Socket:  {info['socket']}")
+        print(f"Buffer:      {info['buffer_bytes']} bytes (sha256: {info['buffer_sha256'] or 'empty'}, source: {info['last_source']}, syncs: {info['sync_count']})")
+        print(f"Termux:API:  {info['termux_api']}")
+        return 0
+
+    api = TermuxAPIBridge()
+    cached = read_cache()
+    info = {
+        "daemon": "stopped",
+        "socket": str(sock),
+        "cache_bytes": len(cached),
+        "termux_api": api.status_summary(),
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+    print(f"Daemon:      stopped (socket {sock} inactive)")
+    print(f"Cache:       {len(cached)} bytes ({cache_path()})")
+    print(f"Termux:API:  {api.status_summary()}")
+    print("Hint:        Start dwm via 'termux-dwm.sh' or run 'termux-clip daemon'")
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    daemon = ClipboardBridgeDaemon(
+        display=args.display,
+        sync_primary=not args.no_primary_sync and SYNC_PRIMARY_DEFAULT,
+    )
+    daemon.run()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "-d", "--display", default=argparse.SUPPRESS,
+        help="Target X11 display (default: $DISPLAY or :0)",
+    )
+
+    p = argparse.ArgumentParser(
+        prog="termux-clip",
+        description="Seamless Android <-> Termux:X11 <-> X11 <-> Termux clipboard bridge.",
+        parents=[common],
+    )
+    p.set_defaults(display=None)
+    sub = p.add_subparsers(dest="command")
+
+    p_copy = sub.add_parser("copy", aliases=["set", "in", "-i"], parents=[common], help="Copy stdin or args to clipboard")
+    p_copy.add_argument("--no-osc52", action="store_true", help="Disable OSC 52 terminal fallback")
+    p_copy.add_argument("text", nargs="*", help="Optional text to copy (reads stdin if omitted)")
+    p_copy.set_defaults(func=cmd_copy)
+
+    p_paste = sub.add_parser("paste", aliases=["get", "out", "-o"], parents=[common], help="Print clipboard contents to stdout")
+    p_paste.set_defaults(func=cmd_paste)
+
+    p_daemon = sub.add_parser("daemon", parents=[common], help="Run the event-driven X11 + IPC clipboard bridge daemon")
+    p_daemon.add_argument("--no-primary-sync", action="store_true", help="Disable PRIMARY <-> CLIPBOARD sync")
+    p_daemon.set_defaults(func=cmd_daemon)
+
+    p_status = sub.add_parser("status", parents=[common], help="Show clipboard bridge status")
+    p_status.add_argument("--json", action="store_true", help="Output status as JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_clear = sub.add_parser("clear", parents=[common], help="Clear clipboard buffer and cache")
+    p_clear.set_defaults(func=cmd_clear)
+
+    return p
+
+
+def main() -> int:
+    # Support short xclip-like flags (-i / -o) seamlessly at top level too
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("-i", "--in"):
+        argv = ["copy"] + argv[1:]
+    elif argv and argv[0] in ("-o", "--out"):
+        argv = ["paste"] + argv[1:]
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
