@@ -1,0 +1,244 @@
+#!/bin/sh
+# dmenu-files: System-agnostic POSIX file launcher for dmenu.
+#
+# Searches all regular files under $HOME (or --root) excluding hidden
+# directories and dotfiles starting with '.', lets the user pick one via
+# dmenu (case-insensitive vertical list), and opens it via the system opener.
+#
+# Declared dependencies:
+#   Required: POSIX sh, find, sed, sort, dmenu, xdg-open (or open / termux-open)
+#   Optional: fd (used automatically for faster traversal when available)
+#
+# Strictly POSIX sh (no bashisms).
+
+set -eu
+
+SCRIPT_NAME="${0##*/}"
+SEARCH_ROOT="${DMENU_FILES_ROOT:-$HOME}"
+DMENU_LINES="${DMENU_FILES_LINES:-15}"
+DMENU_PROMPT="${DMENU_FILES_PROMPT:-files:}"
+OPT_MODE="open"
+
+die() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME [OPTIONS] [DMENU_ARGS...]
+
+Search all non-hidden files under \$HOME (excluding dot-prefixed folders)
+in dmenu and open the selected file with xdg-open.
+
+Options:
+  --root DIR        Directory to search (default: \$DMENU_FILES_ROOT or \$HOME)
+  --lines N         Number of vertical dmenu lines (default: $DMENU_LINES)
+  --prompt TEXT     dmenu prompt text (default: "$DMENU_PROMPT")
+  --print           Print selected full path to stdout instead of opening
+  --list            Print candidate relative file paths and exit
+  --check-deps      Verify declared dependencies and exit
+  -h, --help        Show this help message
+
+Any standard dmenu flags (-m, -fn, -nb, -nf, -sb, -sf, -b, -f, -i, -l, -p)
+are forwarded directly to dmenu.
+
+Declared dependencies:
+  Required: sh, find, sed, sort, dmenu, xdg-open (fallback: open, termux-open)
+  Optional: fd (faster file discovery; falls back to POSIX find)
+EOF
+}
+
+resolve_opener() {
+    if [ -n "${DMENU_FILES_OPENER:-}" ]; then
+        command -v "$DMENU_FILES_OPENER" >/dev/null 2>&1 && {
+            printf '%s\n' "$DMENU_FILES_OPENER"
+            return 0
+        }
+        return 1
+    fi
+    for _op in xdg-open open termux-open; do
+        if command -v "$_op" >/dev/null 2>&1; then
+            printf '%s\n' "$_op"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_deps() {
+    _cd_fail=0
+    for _req in find sed sort dmenu; do
+        if command -v "$_req" >/dev/null 2>&1; then
+            printf '[OK]   required: %s (%s)\n' "$_req" "$(command -v "$_req")"
+        else
+            printf '[MISS] required: %s\n' "$_req" >&2
+            _cd_fail=1
+        fi
+    done
+
+    if _cd_op="$(resolve_opener)"; then
+        printf '[OK]   required: opener -> %s (%s)\n' "$_cd_op" "$(command -v "$_cd_op")"
+    else
+        printf '[MISS] required: opener (xdg-open / open / termux-open)\n' >&2
+        _cd_fail=1
+    fi
+
+    if command -v fd >/dev/null 2>&1; then
+        printf '[OK]   optional: fd (%s)\n' "$(command -v fd)"
+    else
+        printf '[INFO] optional: fd not installed (using POSIX find fallback)\n'
+    fi
+
+    return "$_cd_fail"
+}
+
+list_files() {
+    [ -d "$SEARCH_ROOT" ] || die "search root does not exist: $SEARCH_ROOT"
+
+    if command -v fd >/dev/null 2>&1; then
+        # --no-ignore keeps project/gitignored files visible while default
+        # behavior (without --hidden) skips all dot-prefixed folders & files.
+        (
+            cd "$SEARCH_ROOT" || exit 1
+            fd --type f --no-ignore --color=never . 2>/dev/null | sed 's|^\./||' | sort
+        )
+    else
+        # Strictly POSIX find: prune every dot-prefixed entry other than '.'
+        (
+            cd "$SEARCH_ROOT" || exit 1
+            find . \( -name '.*' ! -name '.' -prune \) -o -type f -print 2>/dev/null \
+                | sed 's|^\./||' \
+                | sort
+        )
+    fi
+}
+
+main() {
+    _has_l=0
+    _has_p=0
+    _has_i=0
+
+    # Parse own options while preserving arbitrary dmenu flags in "$@"
+    _argc=$#
+    _idx=0
+    while [ "$_idx" -lt "$_argc" ]; do
+        _arg="$1"
+        shift
+        _idx=$((_idx + 1))
+
+        case "$_arg" in
+            --root)
+                [ "$_idx" -lt "$_argc" ] || die "--root requires a directory"
+                SEARCH_ROOT="$1"
+                shift
+                _idx=$((_idx + 1))
+                ;;
+            --lines)
+                [ "$_idx" -lt "$_argc" ] || die "--lines requires a number"
+                DMENU_LINES="$1"
+                shift
+                _idx=$((_idx + 1))
+                ;;
+            --prompt)
+                [ "$_idx" -lt "$_argc" ] || die "--prompt requires text"
+                DMENU_PROMPT="$1"
+                shift
+                _idx=$((_idx + 1))
+                ;;
+            --print)
+                OPT_MODE="print"
+                ;;
+            --list)
+                OPT_MODE="list"
+                ;;
+            --check-deps)
+                OPT_MODE="check-deps"
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                while [ "$_idx" -lt "$_argc" ]; do
+                    set -- "$@" "$1"
+                    shift
+                    _idx=$((_idx + 1))
+                done
+                ;;
+            -l)
+                _has_l=1
+                set -- "$@" "$_arg"
+                if [ "$_idx" -lt "$_argc" ]; then
+                    set -- "$@" "$1"
+                    shift
+                    _idx=$((_idx + 1))
+                fi
+                ;;
+            -p)
+                _has_p=1
+                set -- "$@" "$_arg"
+                if [ "$_idx" -lt "$_argc" ]; then
+                    set -- "$@" "$1"
+                    shift
+                    _idx=$((_idx + 1))
+                fi
+                ;;
+            -i)
+                _has_i=1
+                set -- "$@" "$_arg"
+                ;;
+            -m|-fn|-nb|-nf|-sb|-sf|-w)
+                set -- "$@" "$_arg"
+                if [ "$_idx" -lt "$_argc" ]; then
+                    set -- "$@" "$1"
+                    shift
+                    _idx=$((_idx + 1))
+                fi
+                ;;
+            *)
+                set -- "$@" "$_arg"
+                ;;
+        esac
+    done
+
+    case "$OPT_MODE" in
+        check-deps)
+            check_deps
+            exit $?
+            ;;
+        list)
+            list_files
+            exit 0
+            ;;
+    esac
+
+    command -v dmenu >/dev/null 2>&1 || die "'dmenu' not found in PATH"
+
+    # Prepend default case-insensitive, vertical list, and prompt flags unless caller supplied them
+    if [ "$_has_p" -eq 0 ]; then
+        set -- -p "$DMENU_PROMPT" "$@"
+    fi
+    if [ "$_has_l" -eq 0 ]; then
+        set -- -l "$DMENU_LINES" "$@"
+    fi
+    if [ "$_has_i" -eq 0 ]; then
+        set -- -i "$@"
+    fi
+
+    _selection="$(list_files | dmenu "$@")" || exit 0
+    [ -n "$_selection" ] || exit 0
+
+    _target="${SEARCH_ROOT%/}/$_selection"
+    [ -e "$_target" ] || die "selected path not found: $_target"
+
+    if [ "$OPT_MODE" = "print" ]; then
+        printf '%s\n' "$_target"
+        exit 0
+    fi
+
+    _opener="$(resolve_opener)" || die "no file opener found (install xdg-utils for xdg-open)"
+    exec "$_opener" "$_target"
+}
+
+main "$@"

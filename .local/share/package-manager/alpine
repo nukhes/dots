@@ -25,5 +25,6 @@ ncurses
 dbus-x11
 setxkbmap
 udiskie
+xdg-utils
 pipewire
 pipewire-pulse

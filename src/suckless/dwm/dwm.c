@@ -1653,7 +1653,7 @@ spawn(const Arg *arg)
 	struct sigaction sa;
 	pid_t pid;
 
-	if (arg->v == dmenucmd)
+	if (arg->v == dmenucmd || arg->v == filecmd)
 		snprintf(dmenumon, sizeof(dmenumon), "%d", selmon->num);
 
 	if ((pid = fork()) == -1) {

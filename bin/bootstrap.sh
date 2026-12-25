@@ -69,7 +69,7 @@ for f in "$HOME/bin"/*; do
 done
 
 if [ -x "$HOME/bin/suckless" ] && [ -d "$HOME/src/suckless" ]; then
-	log "suckless (dwm, dmenu, st)"
+	log "suckless (dwm, dmenu, st, slstatus)"
 	"$HOME/bin/suckless" install
 fi
 

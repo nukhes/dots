@@ -31,7 +31,8 @@ GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
 DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$SCRIPT_DIR/termux-dwm.sh}"
 X11_PREFS_BIN="${X11_PREFS_BIN:-$SCRIPT_DIR/termux-x11-prefs}"
 SUCKLESS_BIN="${SUCKLESS_BIN:-$SCRIPT_DIR/suckless}"
-SLSTATUS_BIN="${SLSTATUS_BIN:-$SCRIPT_DIR/termux-status}"
+DMENU_FILES_BIN="${DMENU_FILES_BIN:-$SCRIPT_DIR/dmenu-files}"
+SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/.local/bin/slstatus}"
 CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
 ST_WRAPPER_BIN="${ST_WRAPPER_BIN:-$SCRIPT_DIR/st}"
 XDG_OPEN_BIN="${XDG_OPEN_BIN:-$SCRIPT_DIR/xdg-open}"
@@ -594,18 +595,19 @@ check_binaries_and_packages() {
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
     check_script_file "$X11_PREFS_BIN" "termux-x11-prefs" 1
     check_script_file "$SUCKLESS_BIN" "suckless" 1
+    check_script_file "$DMENU_FILES_BIN" "dmenu-files" 1
     check_script_file "$ST_WRAPPER_BIN" "st wrapper" 1
     check_script_file "$XDG_OPEN_BIN" "xdg-open wrapper" 1
 
-    # Verify local suckless tools (dwm, dmenu, st) built from ~/src/suckless into ~/.local/bin
+    # Verify local suckless tools (dwm, dmenu, st, slstatus) built from ~/src/suckless into ~/.local/bin
     _cbp_sl_miss=""
-    for _cbp_sl in dwm dmenu st; do
+    for _cbp_sl in dwm dmenu st slstatus; do
         if [ ! -x "$HOME/.local/bin/$_cbp_sl" ]; then
             _cbp_sl_miss="${_cbp_sl_miss:+$_cbp_sl_miss }$_cbp_sl"
         fi
     done
     if [ -z "$_cbp_sl_miss" ]; then
-        report_pass "Local suckless binaries built in $HOME/.local/bin (dwm, dmenu, st)"
+        report_pass "Local suckless binaries built in $HOME/.local/bin (dwm, dmenu, st, slstatus)"
     else
         report_warn "Missing local suckless binary(ies) in $HOME/.local/bin: $_cbp_sl_miss" \
             "Run: ~/bin/suckless install"
@@ -622,14 +624,14 @@ check_binaries_and_packages() {
             "Stock st hardcodes pixelsize=12 and ignores Xft.dpi; put \$HOME/bin before \$PREFIX/bin in PATH"
     fi
 
-    # Status bar script
+    # Status bar binary
     if [ -x "$SLSTATUS_BIN" ]; then
         report_pass "Status bar available: $SLSTATUS_BIN"
     elif command -v slstatus >/dev/null 2>&1; then
         report_pass "Status bar available: $(command -v slstatus)"
     else
         report_warn "No status bar binary found ($SLSTATUS_BIN or slstatus)" \
-            "Restore ~/bin/termux-status or install slstatus"
+            "Run: ~/bin/suckless install slstatus"
     fi
 
     # Clipboard bridge script

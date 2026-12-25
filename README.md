@@ -33,8 +33,8 @@ This section documents how the dotfiles, scripts, runtime invariants, and deskto
   - **Always** run Git commands against the dotfiles with `git --git-dir="$HOME/.cfg" --work-tree="$HOME" ...` (or the `config` alias from `~/.aliases`). Do not run plain `git` in `$HOME`.
   - New files under `$HOME` do not appear in `config status` until explicitly staged with `config add <path>`.
 - **Portability & language conventions**:
-  - All shell scripts (`~/bin/*.sh`, `~/bin/gpu-stack`, `~/bin/termux-x11-prefs`, `~/bin/suckless`, `~/bin/st`, `~/bin/xdg-open`, `~/.xinitrc`) are **strictly POSIX `sh` (`#!/bin/sh`)** — no bashisms (`[[ ]]`, `local`, arrays, `wait -n`). Validate edits with `sh -n <file>` (and `dash -n <file>` if installed).
-  - Python utilities (`~/bin/termux-clip`, `~/bin/termux-status`) target Python 3 stdlib + `ctypes` (`libX11`, `libXfixes`) with **zero** third-party pip packages.
+  - All shell scripts (`~/bin/*.sh`, `~/bin/gpu-stack`, `~/bin/termux-x11-prefs`, `~/bin/suckless`, `~/bin/dmenu-files`, `~/bin/st`, `~/bin/xdg-open`, `~/.xinitrc`) are **strictly POSIX `sh` (`#!/bin/sh`)** — no bashisms (`[[ ]]`, `local`, arrays, `wait -n`). Validate edits with `sh -n <file>` (and `dash -n <file>` if installed).
+  - Python utilities (`~/bin/termux-clip`) target Python 3 stdlib + `ctypes` (`libX11`, `libXfixes`) with **zero** third-party pip packages.
   - Never hardcode device models, usernames, or `/data/data/com.termux/...` paths without fallbacks; scripts resolve `PREFIX`/`SYS_PREFIX`, `TMPDIR`, and `XDG_RUNTIME_DIR` dynamically and probe hardware capabilities at runtime.
 - **Target environments**:
   - **Primary**: Termux on Android running a full X11 desktop (`Termux:X11` + `dwm`). Audited on Samsung Galaxy Tab S10 Lite (`SM-X400`, Exynos 1380, ARM Mali-G68 Valhall r38p1, Android 16, `2112×1320` @ 90 Hz, `ro.sf.lcd_density=240`).
@@ -48,8 +48,8 @@ This section documents how the dotfiles, scripts, runtime invariants, and deskto
 | **Dev Tools** | `.gitconfig`, `.tmux.conf`, `.config/nvim/init.lua`, `.gemini/config/config.json` | Git workflow (`nvim` editor, rebase pull, `zdiff3`, `histogram` diff, `rerere`, aliases); tmux (`Ctrl-a` prefix, `\|`/`-` splits, mouse, OSC 52 + `termux-clip` copy hooks); Neovim (dark, `termguicolors`, 4-space indent, `termux-clip` `unnamedplus` clipboard); Gemini CLI config (`swarm` plugin enabled). |
 | **Termux App** | `.termux/termux.properties` | Enables `allow-external-apps = true`, sets default working dir, hides extra keys (`extra-keys = []`). |
 | **Bootstrap & Packages** | `bin/bootstrap.sh`, `.local/share/package-manager/{termux,alpine}`, `bin/termux-steroids.sh` | Cross-distro package installer + SSH key & `agy` CLI bootstrap; optional root-only (`tsu`) Android performance tuning script. |
-| **Suckless Sources & Builder** | `src/suckless/{dwm,dmenu,st}/`, `bin/suckless` | Vendored upstream source trees (no `.git`, no docs) for `dwm` (6.8), `dmenu` (5.4), and `st` (0.9.3), built and installed into `~/.local/bin` via the system-agnostic POSIX builder `~/bin/suckless` instead of distro packages. |
-| **Desktop Session & GPU** | `bin/termux-dwm.sh`, `bin/gpu-stack`, `bin/termux-x11-prefs`, `bin/termux-status`, `bin/st`, `.xinitrc`, `.config/termux-x11/{base.conf,profiles/*.conf}` | Managed `Termux:X11` + `dwm` supervisor, capability-driven GPU stack probe/env/audit tool, declarative idempotent Termux:X11 preference reconciler & input profiles (`desktop`, `touch`, `touch-direct`, `kbd`, `stylus`), `libX11` status bar daemon, HiDPI `st` wrapper, and portable Linux `.xinitrc`. |
+| **Suckless Sources & Builder** | `src/suckless/{dwm,dmenu,st,slstatus}/`, `bin/suckless`, `bin/dmenu-files` | Vendored upstream source trees (no `.git`, no docs) for `dwm` (6.8, with `MOD+Shift+p` bound to `dmenu-files`), `dmenu` (5.4), `st` (0.9.3), and `slstatus` (1.1), built into `~/.local/bin` via `~/bin/suckless`, plus the POSIX `dmenu-files` home file launcher. |
+| **Desktop Session & GPU** | `bin/termux-dwm.sh`, `bin/gpu-stack`, `bin/termux-x11-prefs`, `bin/st`, `.xinitrc`, `.config/termux-x11/{base.conf,profiles/*.conf}` | Managed `Termux:X11` + `dwm` supervisor, capability-driven GPU stack probe/env/audit tool, declarative idempotent Termux:X11 preference reconciler & input profiles (`desktop`, `touch`, `touch-direct`, `kbd`, `stylus`), HiDPI `st` wrapper, and portable Linux `.xinitrc`. |
 | **Clipboard & MIME** | `bin/termux-clip`, `bin/xdg-open`, `.config/mimeapps.list`, `.local/share/applications/*.desktop` | Event-driven X11/Android/CLI clipboard bridge; context-aware X11 vs. Android `xdg-open` wrapper; default MIME associations and custom `.desktop` launchers (`st`, `st-nvim`, `mpv`, `zathura`). |
 | **File Manager & XFCE** | `.config/Thunar/uca.xml`, `.config/xfce4/helpers.rc`, `.config/xfce4/xfconf/xfce-perchannel-xml/{thunar,xsettings}.xml`, `.local/share/xfce4/helpers/custom-TerminalEmulator.desktop` | Thunar preferences, custom context-menu actions (`Open Terminal Here`, `Open in Neovim`, `Copy Path`), and XFCE/exo helper bindings to `chromium`, `thunar`, and `st`. |
 | **Audio** | `.config/pulse/{client.conf,daemon.conf,default.pa}` | Persistent PulseAudio user daemon (48 kHz, Unix + `127.0.0.1` TCP sockets, OpenSL ES `module-sles-sink`). |
@@ -82,11 +82,11 @@ This section documents how the dotfiles, scripts, runtime invariants, and deskto
    - Lines 4+: one package per line (`#` comments and blank lines skipped)
 3. On Termux, runs `termux-setup-storage` if `~/storage` does not exist.
 4. On non-Alpine systems, installs `agy` (Antigravity CLI) with `--skip-path` if missing.
-5. Generates `~/.ssh/id_ed25519` (empty passphrase) if missing, runs `chmod +x ~/bin/*`, and runs `~/bin/suckless install` to build and install `dwm`, `dmenu`, and `st` into `~/.local/bin`.
+5. Generates `~/.ssh/id_ed25519` (empty passphrase) if missing, runs `chmod +x ~/bin/*`, and runs `~/bin/suckless install` to build and install `dwm`, `dmenu`, `st`, and `slstatus` into `~/.local/bin`.
 
 #### Local Suckless Toolchain (`~/src/suckless/` & `~/bin/suckless`)
 
-`dwm`, `dmenu`, and `st` are maintained directly inside the dotfiles repo under `~/src/suckless/{dwm,dmenu,st}` (vendored source code only — `.git` and docs stripped) rather than relying on OS packages.
+`dwm`, `dmenu`, `st`, and `slstatus` are maintained directly inside the dotfiles repo under `~/src/suckless/{dwm,dmenu,st,slstatus}` (vendored source code only — `.git` and docs stripped) rather than relying on OS packages.
 
 - **`~/bin/suckless`** (`install`, `build`, `clean`, `uninstall`, `probe`, `status`) is strictly POSIX and system-agnostic:
   - Auto-detects host OS, compiler (`cc`/`clang`/`gcc`), `make`/`gmake`, and `pkg-config` flags for `x11`, `xft`, `fontconfig`, `freetype2`, and optional `xinerama` (with multi-OS header/lib path fallbacks).
@@ -112,7 +112,7 @@ termux-dwm.sh (supervisor)
  │      ├── source ~/.xprofile (if present) + xrdb -merge ~/.Xresources + sync Xft.dpi
  │      ├── gnome-keyring-daemon --components=secrets (if DWM_START_KEYRING=true)
  │      ├── termux-clip daemon --display :N
- │      ├── termux-status
+ │      ├── slstatus
  │      ├── ~/.config/dwm/autostart.sh (if executable)
  │      └── dwm
  └── 6. Blocks on FIFO FD 3 (zero polling) until x11 | app_closed | session exits
@@ -187,8 +187,8 @@ Subcommands: `copy` (`set`/`in`/`-i`), `paste` (`get`/`out`/`-o`), `daemon`, `st
   - Persistent daemon (`exit-idle-time = -1`), 48 kHz `s16le`, `flat-volumes = no`, `realtime-scheduling = no`.
   - Exposes both `module-native-protocol-unix` (Termux/X11) and `module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1` (proot/chroot sessions via `PULSE_SERVER=127.0.0.1`).
   - **Critical invariant**: Always use **`module-sles-sink` (OpenSL ES)** — **`module-aaudio-sink` deadlocks PulseAudio on Android 16 / Exynos**. `termux-dwm.sh` verifies responsiveness via `pactl info` and auto-restarts hung daemons.
-- **Status bar (`~/bin/termux-status`)**:
-  - Updates X11 root `WM_NAME` every 2 s (`SLSTATUS_INTERVAL`) via persistent `libX11` `ctypes` connection. Reads `/proc` and `/sys` in-process (zero forks/tick) for CPU%, RAM, disk free, thermal zone, active network RX/TX rate, battery (sysfs or async `termux-battery-status` fallback every 30 s), and timestamp. Supports `--stdout` and `--once`.
+- **Status bar (`slstatus`, built from `~/src/suckless/slstatus`)**:
+  - Compiled C status monitor (`~/.local/bin/slstatus`) updating X11 root `WM_NAME` every 2 s (`RAM used/total | DSK free | date`). Patched with `#ifdef __ANDROID__` guards in `components/load_avg.c` and `components/volume.c` so all components compile cleanly on both Termux/Bionic and standard Linux/BSD. Supports `-s` (stdout) and `-1` (one-shot).
 - **MIME & Desktop Routing (`.config/mimeapps.list` + `.local/share/applications/`)**:
   - HTTP/HTTPS/HTML → `chromium.desktop`
   - PDF/EPUB/DjVu/OXPS → `org.pwmt.zathura-pdf-mupdf.desktop` (`zathura`)

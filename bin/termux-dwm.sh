@@ -124,7 +124,7 @@ X11_PROFILE_FILE="$XDG_RUNTIME_DIR/dwm-x11-profile-${DISPLAY_NUM}"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
 APP_LOG_FIFO="$XDG_RUNTIME_DIR/dwm-x11log-${DISPLAY_NUM}.fifo"
 VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
-SLSTATUS_BIN="${SLSTATUS_BIN:-$SCRIPT_DIR/termux-status}"
+SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/.local/bin/slstatus}"
 CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
 CLIP_SOCKET="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
 
@@ -199,7 +199,7 @@ Environment overrides:
   DWM_START_KEYRING      true | false to pre-start gnome-keyring secrets daemon (default: true)
   NO_AT_BRIDGE           1 | 0 to disable GTK/Chromium AT-SPI accessibility bus (default: 1)
   CHROMIUM_USER_FLAGS    Override automatic Chromium GPU/scale flags
-  SLSTATUS_BIN           Status bar executable (default: \$HOME/bin/termux-status)
+  SLSTATUS_BIN           Status bar executable (default: \$HOME/.local/bin/slstatus or slstatus in PATH)
   CLIPBOARD_BIN          Clipboard bridge executable (default: \$HOME/bin/termux-clip)
   X11_PREFS_BIN          Preference reconciler executable (default: \$HOME/bin/termux-x11-prefs)
   TERMUX_CLIP_SYNC_PRIMARY
@@ -831,11 +831,11 @@ run_session_inner() {
 
     if [ -x "$SLSTATUS_BIN" ]; then
         log "Starting status bar ($SLSTATUS_BIN)..."
-        "$SLSTATUS_BIN" >>"$LOG_FILE" 2>&1 &
+        (cd "$HOME" && exec "$SLSTATUS_BIN") >>"$LOG_FILE" 2>&1 </dev/null &
         INNER_SLSTATUS_PID=$!
     elif command -v slstatus >/dev/null 2>&1; then
         log "Starting slstatus from PATH..."
-        slstatus >>"$LOG_FILE" 2>&1 &
+        (cd "$HOME" && exec slstatus) >>"$LOG_FILE" 2>&1 </dev/null &
         INNER_SLSTATUS_PID=$!
     fi
 
