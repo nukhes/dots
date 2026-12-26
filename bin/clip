@@ -1,0 +1,293 @@
+#!/bin/sh
+# clip: Platform-agnostic POSIX clipboard abstraction.
+#
+# Automatically selects the best available backend across Wayland, X11
+# (termux-clip daemon, xclip, xsel), macOS (pbcopy/pbpaste), Termux/Android,
+# and headless/SSH terminals (OSC 52 + 0600 runtime cache).
+
+set -eu
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+if command -v dots_init_xdg >/dev/null 2>&1; then
+	dots_init_xdg
+fi
+
+SCRIPT_NAME="$(basename -- "$0")"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"
+CACHE_FILE="$RUNTIME_DIR/clip.cache"
+OPT_NO_OSC52=0
+OPT_DISPLAY=""
+
+usage() {
+	cat <<EOF
+Usage: $SCRIPT_NAME [-d DISPLAY] <command> [args...]
+
+Platform-agnostic clipboard CLI (Wayland, X11, Termux, macOS, OSC 52).
+
+Commands:
+  copy [--no-osc52] [TEXT...]   Copy stdin (or TEXT) to clipboard (aliases: set, in, -i)
+  paste                         Write clipboard contents to stdout (aliases: get, out, -o)
+  clear                         Clear clipboard
+  status                        Show active clipboard backend
+  backend                       Print selected backend name
+EOF
+}
+
+display_num() {
+	_dn="${OPT_DISPLAY:-${DISPLAY:-:${DWM_DISPLAY:-0}}}"
+	_dn="${_dn#*:}"
+	_dn="${_dn%%.*}"
+	case "$_dn" in
+		*[!0-9]*|"") printf '0\n' ;;
+		*) printf '%s\n' "$_dn" ;;
+	esac
+}
+
+termux_clip_socket_active() {
+	_tcs="$RUNTIME_DIR/termux-clip-$(display_num).sock"
+	[ -S "$_tcs" ] && command -v termux-clip >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1
+}
+
+select_backend() {
+	if [ -n "${CLIP_BACKEND:-}" ]; then
+		printf '%s\n' "$CLIP_BACKEND"
+		return 0
+	fi
+
+	# 1. Wayland native
+	if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1 && command -v wl-paste >/dev/null 2>&1; then
+		printf 'wayland\n'
+		return 0
+	fi
+
+	# 2. Active termux-clip IPC daemon (fast <1ms path on Termux:X11 or X11)
+	if termux_clip_socket_active; then
+		printf 'termux-clip\n'
+		return 0
+	fi
+
+	# 3. Standard X11 tools on Linux/BSD/NixOS
+	if [ -n "${OPT_DISPLAY:-${DISPLAY:-}}" ]; then
+		if command -v xclip >/dev/null 2>&1; then
+			printf 'xclip\n'
+			return 0
+		fi
+		if command -v xsel >/dev/null 2>&1; then
+			printf 'xsel\n'
+			return 0
+		fi
+	fi
+
+	# 4. macOS native
+	if command -v pbcopy >/dev/null 2>&1 && command -v pbpaste >/dev/null 2>&1; then
+		printf 'pbcopy\n'
+		return 0
+	fi
+
+	# 5. Termux/Android fallback via termux-clip (safe Termux:API + OSC 52 + cache)
+	if command -v termux-clip >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+		if [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux/files/usr ] || [ -n "${OPT_DISPLAY:-${DISPLAY:-}}" ]; then
+			printf 'termux-clip\n'
+			return 0
+		fi
+	fi
+
+	# 6. Pure POSIX fallback (OSC 52 + 0600 cache)
+	printf 'cache\n'
+}
+
+write_cache_file() {
+	mkdir -p -m 0700 "$RUNTIME_DIR" 2>/dev/null || :
+	(
+		umask 077
+		_tmp="$CACHE_FILE.tmp.$$"
+		cat >"$_tmp" && mv -f "$_tmp" "$CACHE_FILE"
+	)
+}
+
+emit_osc52() {
+	[ "$OPT_NO_OSC52" -eq 0 ] || return 0
+	[ -w /dev/tty ] || return 0
+	command -v base64 >/dev/null 2>&1 || return 0
+	_b64="$(base64 <"$CACHE_FILE" 2>/dev/null | tr -d '\r\n')"
+	[ -n "$_b64" ] || return 0
+	# Cap at standard safe ~100 KB base64 payload
+	[ "${#_b64}" -le 100000 ] || return 0
+	if [ -n "${TMUX:-}" ]; then
+		printf '\033Ptmux;\033\033]52;c;%s\007\033\\' "$_b64" >/dev/tty 2>/dev/null || :
+	else
+		printf '\033]52;c;%s\007' "$_b64" >/dev/tty 2>/dev/null || :
+	fi
+}
+
+do_copy() {
+	_be="$(select_backend)"
+	_has_args=0
+	[ $# -gt 0 ] && _has_args=1
+
+	case "$_be" in
+		wayland)
+			if [ "$_has_args" -eq 1 ]; then printf '%s' "$*" | wl-copy; else wl-copy; fi
+			;;
+		termux-clip)
+			set -- copy
+			[ -n "$OPT_DISPLAY" ] && set -- -d "$OPT_DISPLAY" "$@"
+			[ "$OPT_NO_OSC52" -eq 1 ] && set -- "$@" --no-osc52
+			if [ "$_has_args" -eq 1 ]; then
+				printf '%s' "$_arg_text" | termux-clip "$@"
+			else
+				termux-clip "$@"
+			fi
+			;;
+		xclip)
+			if [ "$_has_args" -eq 1 ]; then
+				printf '%s' "$_arg_text" | DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xclip -selection clipboard -in
+			else
+				DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xclip -selection clipboard -in
+			fi
+			;;
+		xsel)
+			if [ "$_has_args" -eq 1 ]; then
+				printf '%s' "$_arg_text" | DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xsel --clipboard --input
+			else
+				DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xsel --clipboard --input
+			fi
+			;;
+		pbcopy)
+			if [ "$_has_args" -eq 1 ]; then printf '%s' "$_arg_text" | pbcopy; else pbcopy; fi
+			;;
+		*)
+			if [ "$_has_args" -eq 1 ]; then
+				printf '%s' "$_arg_text" | write_cache_file
+			else
+				write_cache_file
+			fi
+			emit_osc52
+			;;
+	esac
+}
+
+do_paste() {
+	_be="$(select_backend)"
+	case "$_be" in
+		wayland)
+			wl-paste --no-newline 2>/dev/null || :
+			;;
+		termux-clip)
+			if [ -n "$OPT_DISPLAY" ]; then
+				termux-clip -d "$OPT_DISPLAY" paste
+			else
+				termux-clip paste
+			fi
+			;;
+		xclip)
+			DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xclip -selection clipboard -out 2>/dev/null || :
+			;;
+		xsel)
+			DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xsel --clipboard --output 2>/dev/null || :
+			;;
+		pbcopy)
+			pbpaste 2>/dev/null || :
+			;;
+		*)
+			[ -r "$CACHE_FILE" ] && cat "$CACHE_FILE" || :
+			;;
+	esac
+}
+
+do_clear() {
+	_be="$(select_backend)"
+	case "$_be" in
+		wayland) wl-copy --clear 2>/dev/null || : ;;
+		termux-clip)
+			if [ -n "$OPT_DISPLAY" ]; then
+				termux-clip -d "$OPT_DISPLAY" clear
+			else
+				termux-clip clear
+			fi
+			;;
+		xclip) printf '' | DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xclip -selection clipboard -in 2>/dev/null || : ;;
+		xsel)  DISPLAY="${OPT_DISPLAY:-$DISPLAY}" xsel --clipboard --delete 2>/dev/null || : ;;
+		pbcopy) printf '' | pbcopy ;;
+		*) rm -f "$CACHE_FILE" ;;
+	esac
+}
+
+do_status() {
+	_be="$(select_backend)"
+	printf 'Backend:     %s\n' "$_be"
+	if [ "$_be" = "termux-clip" ]; then
+		if [ -n "$OPT_DISPLAY" ]; then
+			termux-clip -d "$OPT_DISPLAY" status
+		else
+			termux-clip status
+		fi
+	fi
+}
+
+main() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-d|--display)
+				[ $# -ge 2 ] || { printf '%s: --display requires an argument\n' "$SCRIPT_NAME" >&2; exit 2; }
+				OPT_DISPLAY="$2"
+				shift 2
+				;;
+			-h|--help)
+				usage
+				exit 0
+				;;
+			*)
+				break
+				;;
+		esac
+	done
+
+	_cmd="${1:-}"
+	[ -n "$_cmd" ] || { usage; exit 0; }
+	shift
+
+	case "$_cmd" in
+		copy|set|in|-i|--in)
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--no-osc52) OPT_NO_OSC52=1; shift ;;
+					-d|--display)
+						[ $# -ge 2 ] || exit 2
+						OPT_DISPLAY="$2"; shift 2 ;;
+					--) shift; break ;;
+					*) break ;;
+				esac
+			done
+			_arg_text="$*"
+			do_copy "$@"
+			;;
+		paste|get|out|-o|--out)
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					-d|--display)
+						[ $# -ge 2 ] || exit 2
+						OPT_DISPLAY="$2"; shift 2 ;;
+					*) shift ;;
+				esac
+			done
+			do_paste
+			;;
+		clear)
+			do_clear
+			;;
+		status)
+			do_status
+			;;
+		backend)
+			select_backend
+			;;
+		*)
+			printf '%s: unknown command: %s\n' "$SCRIPT_NAME" "$_cmd" >&2
+			exit 2
+			;;
+	esac
+}
+
+main "$@"

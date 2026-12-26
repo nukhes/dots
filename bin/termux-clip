@@ -23,6 +23,9 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import ctypes.util
+import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -33,6 +36,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -67,9 +71,20 @@ def detect_tmpdir() -> str:
 
 
 def get_runtime_dir() -> Path:
-    rdir = os.environ.get("XDG_RUNTIME_DIR") or detect_tmpdir()
+    rdir = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not rdir or rdir in ("/tmp", "/var/tmp"):
+        rdir = f"{detect_tmpdir().rstrip('/')}/runtime-{os.getuid()}"
     p = Path(rdir)
-    p.mkdir(parents=True, exist_ok=True)
+    if not p.exists():
+        old_umask = os.umask(0o077)
+        try:
+            p.mkdir(parents=True, exist_ok=True, mode=0o700)
+        finally:
+            os.umask(old_umask)
+    try:
+        os.chmod(str(p), 0o700)
+    except OSError:
+        pass
     return p
 
 
@@ -395,22 +410,33 @@ class XEvent(ctypes.Union):
     ]
 
 
-def _load_cdll(*names: str) -> ctypes.CDLL:
+def _load_cdll(lib_short: str, *fallback_names: str) -> ctypes.CDLL:
+    candidates: list[str] = []
+    found = ctypes.util.find_library(lib_short)
+    if found:
+        candidates.append(found)
+    candidates.extend(fallback_names)
+    # OpenBSD/BSD versioned shared libraries (e.g., /usr/X11R6/lib/libX11.so.18.0)
+    for base_dir in ("/usr/X11R6/lib", "/usr/local/lib", f"{detect_prefix()}/lib"):
+        for match in sorted(glob.glob(f"{base_dir}/lib{lib_short}.so*"), reverse=True):
+            if match not in candidates:
+                candidates.append(match)
+
     last_err: Optional[OSError] = None
-    for name in names:
+    for name in candidates:
         try:
             return ctypes.CDLL(name)
         except OSError as exc:
             last_err = exc
-    raise RuntimeError(f"failed to load shared library {names}: {last_err}")
+    raise RuntimeError(f"failed to load shared library {lib_short} ({candidates}): {last_err}")
 
 
 class X11ClipboardClient:
     """Low-level X11 + XFixes selection client with UTF8_STRING & INCR support."""
 
-    def __init__(self, display: Optional[str] = None, retries: int = 10) -> None:
-        self.x11 = _load_cdll("libX11.so.6", "libX11.so")
-        self.xfixes = _load_cdll("libXfixes.so.3", "libXfixes.so")
+    def __init__(self, display: Optional[str] = None, retries: int = 10, on_io_error=None) -> None:
+        self.x11 = _load_cdll("X11", "libX11.so.6", "libX11.so", "libX11.dylib")
+        self.xfixes = _load_cdll("Xfixes", "libXfixes.so.3", "libXfixes.so", "libXfixes.dylib")
         self._bind_functions()
 
         # Non-fatal X error handler (e.g., BadWindow when a requestor closes early)
@@ -418,8 +444,16 @@ class X11ClipboardClient:
         self._err_handler = err_cb(lambda _dpy, _ev: 0)
         self.x11.XSetErrorHandler(self._err_handler)
 
+        def _handle_io_err(_dpy: c_void_p) -> int:
+            if on_io_error is not None:
+                try:
+                    on_io_error()
+                except Exception:
+                    pass
+            os._exit(0)
+
         io_cb = ctypes.CFUNCTYPE(c_int, c_void_p)
-        self._io_handler = io_cb(lambda _dpy: os._exit(0))
+        self._io_handler = io_cb(_handle_io_err)
         self.x11.XSetIOErrorHandler(self._io_handler)
 
         disp_bytes = display.encode("utf-8") if display else None
@@ -453,6 +487,8 @@ class X11ClipboardClient:
         self.ATOM_TEXT_PLAIN_UTF8 = self.intern("text/plain;charset=utf-8")
         self.ATOM_INCR = self.intern("INCR")
         self.ATOM_CLIP_PROP = self.intern("TERMUX_CLIP_DATA")
+        self.ATOM_TS_PROP = self.intern("TERMUX_CLIP_TS")
+        self._incr_transfers: dict[tuple[int, int], tuple[bytes, int, int, float]] = {}
 
         self.supported_text_targets = (
             self.ATOM_UTF8_STRING,
@@ -555,9 +591,32 @@ class X11ClipboardClient:
     def get_owner(self, selection: int) -> int:
         return int(self.x11.XGetSelectionOwner(self.dpy, selection))
 
-    def set_owner(self, selection: int, win: Optional[int] = None) -> None:
+    def get_server_timestamp(self) -> int:
+        """Obtain a valid X11 server timestamp (ICCCM §2.1) via zero-length property append."""
+        buf = (c_ubyte * 1)()
+        self.x11.XChangeProperty(
+            self.dpy, self.win, self.ATOM_TS_PROP, XA_STRING, 8, PROP_MODE_REPLACE, buf, 0
+        )
+        self.x11.XFlush(self.dpy)
+        deadline = time.monotonic() + 0.15
+        while time.monotonic() < deadline:
+            if self.x11.XPending(self.dpy) == 0:
+                rem = max(0.0, deadline - time.monotonic())
+                if rem <= 0:
+                    break
+                r, _, _ = select.select([self.fileno()], [], [], min(rem, 0.05))
+                if not r:
+                    continue
+            ev = XEvent()
+            self.x11.XNextEvent(self.dpy, ctypes.byref(ev))
+            if ev.type == PROPERTY_NOTIFY and ev.xproperty.window == self.win and ev.xproperty.atom == self.ATOM_TS_PROP:
+                return int(ev.xproperty.time)
+        return CURRENT_TIME
+
+    def set_owner(self, selection: int, win: Optional[int] = None, timestamp: int = CURRENT_TIME) -> None:
         target_win = self.win if win is None else win
-        self.x11.XSetSelectionOwner(self.dpy, selection, target_win, CURRENT_TIME)
+        ts = timestamp if timestamp != CURRENT_TIME else self.get_server_timestamp()
+        self.x11.XSetSelectionOwner(self.dpy, selection, target_win, ts)
         self.x11.XFlush(self.dpy)
 
     def _read_property_bytes(self, prop: int, delete: bool = True) -> tuple[int, bytes]:
@@ -729,23 +788,86 @@ class X11ClipboardClient:
             if req.target == XA_STRING:
                 # XA_STRING is Latin-1; degrade non-Latin-1 cleanly
                 payload = payload.decode("utf-8", "replace").encode("latin-1", "replace")
-            buf = (c_ubyte * max(1, len(payload)))()
-            if payload:
-                ctypes.memmove(buf, payload, len(payload))
-            self.x11.XChangeProperty(
-                self.dpy,
-                req.requestor,
-                prop,
-                req.target,
-                8,
-                PROP_MODE_REPLACE,
-                buf,
-                len(payload),
-            )
-            xs.property = prop
+            if len(payload) > INCR_CHUNK_BYTES:
+                # ICCCM INCR sender protocol avoids XMaxRequestSize BadLength (>256 KiB)
+                self.x11.XSelectInput(self.dpy, req.requestor, PROPERTY_CHANGE_MASK)
+                size_val = c_ulong(len(payload))
+                self.x11.XChangeProperty(
+                    self.dpy,
+                    req.requestor,
+                    prop,
+                    self.ATOM_INCR,
+                    32,
+                    PROP_MODE_REPLACE,
+                    ctypes.byref(size_val),
+                    1,
+                )
+                self._incr_transfers[(int(req.requestor), int(prop))] = (
+                    payload,
+                    0,
+                    int(req.target),
+                    time.monotonic() + 10.0,
+                )
+                xs.property = prop
+            else:
+                buf = (c_ubyte * max(1, len(payload)))()
+                if payload:
+                    ctypes.memmove(buf, payload, len(payload))
+                self.x11.XChangeProperty(
+                    self.dpy,
+                    req.requestor,
+                    prop,
+                    req.target,
+                    8,
+                    PROP_MODE_REPLACE,
+                    buf,
+                    len(payload),
+                )
+                xs.property = prop
 
         self.x11.XSendEvent(self.dpy, req.requestor, 0, 0, ctypes.byref(reply))
         self.x11.XFlush(self.dpy)
+
+    def handle_incr_property_notify(self, xp: XPropertyEvent) -> None:
+        if xp.state != PROPERTY_DELETE:
+            return
+        key = (int(xp.window), int(xp.atom))
+        state = self._incr_transfers.get(key)
+        if state is None:
+            return
+        payload, offset, target, _ = state
+        chunk = payload[offset : offset + INCR_CHUNK_BYTES]
+        buf = (c_ubyte * max(1, len(chunk)))()
+        if chunk:
+            ctypes.memmove(buf, chunk, len(chunk))
+        self.x11.XChangeProperty(
+            self.dpy,
+            xp.window,
+            xp.atom,
+            target,
+            8,
+            PROP_MODE_REPLACE,
+            buf,
+            len(chunk),
+        )
+        self.x11.XFlush(self.dpy)
+        if not chunk:
+            self._incr_transfers.pop(key, None)
+        else:
+            self._incr_transfers[key] = (
+                payload,
+                offset + len(chunk),
+                target,
+                time.monotonic() + 10.0,
+            )
+
+    def prune_stale_incr(self) -> None:
+        if not self._incr_transfers:
+            return
+        now = time.monotonic()
+        stale = [k for k, v in self._incr_transfers.items() if v[3] < now]
+        for k in stale:
+            self._incr_transfers.pop(k, None)
 
     def close(self) -> None:
         if self.dpy:
@@ -818,8 +940,22 @@ class ClipboardBridgeDaemon:
         self.display_str = display or os.environ.get("DISPLAY") or f":{os.environ.get('DWM_DISPLAY', '0')}"
         self.sync_primary = sync_primary
         self.sock_path = socket_path_for(self.display_str)
-        self.x11 = X11ClipboardClient(self.display_str, retries=15)
+        self.lock_path = self.sock_path.with_suffix(".lock")
+        self._lock_fd = self._acquire_singleton_lock()
+        self.x11 = X11ClipboardClient(
+            self.display_str,
+            retries=15,
+            on_io_error=self._cleanup_runtime_files,
+        )
         self.api = TermuxAPIBridge()
+
+        # Non-blocking coalescing background pusher for Termux:API
+        self._api_lock = threading.Lock()
+        self._api_cond = threading.Condition(self._api_lock)
+        self._api_pending: Optional[bytes] = None
+        self._api_stop = False
+        self._api_thread = threading.Thread(target=self._api_worker, daemon=True)
+        self._api_thread.start()
 
         self.running = True
         self.started_at = time.time()
@@ -835,6 +971,50 @@ class ClipboardBridgeDaemon:
         self._pending_clipboard_read: bool = False
 
         self.server_sock = self._create_ipc_server()
+
+    def _acquire_singleton_lock(self) -> int:
+        old_umask = os.umask(0o077)
+        try:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        finally:
+            os.umask(old_umask)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise RuntimeError(f"daemon already running for {self.display_str} ({self.lock_path})")
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return fd
+
+    def _cleanup_runtime_files(self) -> None:
+        try:
+            self.sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            self.lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _api_worker(self) -> None:
+        while True:
+            with self._api_cond:
+                while self._api_pending is None and not self._api_stop:
+                    self._api_cond.wait(timeout=1.0)
+                if self._api_stop:
+                    return
+                payload = self._api_pending
+                self._api_pending = None
+            if payload is not None and self.api.is_available():
+                self.api.set(payload)
+
+    def _enqueue_api_push(self, data: bytes) -> None:
+        if not self.api.is_available():
+            return
+        with self._api_cond:
+            self._api_pending = data
+            self._api_cond.notify()
 
     def _create_ipc_server(self) -> socket.socket:
         try:
@@ -880,7 +1060,7 @@ class ClipboardBridgeDaemon:
             self.x11.set_owner(self.x11.ATOM_PRIMARY)
 
         if changed and push_api and self.api.is_available():
-            self.api.set(data)
+            self._enqueue_api_push(data)
 
         return changed
 
@@ -1053,10 +1233,13 @@ class ClipboardBridgeDaemon:
             self.x11.x11.XNextEvent(self.x11.dpy, ctypes.byref(ev))
             if ev.type == SELECTION_REQUEST:
                 self._on_selection_request(ev.xselectionrequest)
+            elif ev.type == PROPERTY_NOTIFY:
+                self.x11.handle_incr_property_notify(ev.xproperty)
             elif ev.type == SELECTION_CLEAR:
                 pass  # XFixes notifies us cleanly with the new owner
             elif self.x11.has_xfixes and ev.type == xf_sel_type:
                 self._handle_xfixes_selection(ev.xfixes_selection)
+        self.x11.prune_stale_incr()
 
     def run(self) -> None:
         def _stop(_sig, _frame) -> None:
@@ -1104,12 +1287,16 @@ class ClipboardBridgeDaemon:
             self.close()
 
     def close(self) -> None:
+        with self._api_cond:
+            self._api_stop = True
+            self._api_cond.notify()
         try:
             self.server_sock.close()
         except OSError:
             pass
+        self._cleanup_runtime_files()
         try:
-            self.sock_path.unlink(missing_ok=True)
+            os.close(self._lock_fd)
         except OSError:
             pass
         self.x11.close()
@@ -1233,10 +1420,16 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
-    daemon = ClipboardBridgeDaemon(
-        display=args.display,
-        sync_primary=not args.no_primary_sync and SYNC_PRIMARY_DEFAULT,
-    )
+    try:
+        daemon = ClipboardBridgeDaemon(
+            display=args.display,
+            sync_primary=not args.no_primary_sync and SYNC_PRIMARY_DEFAULT,
+        )
+    except RuntimeError as exc:
+        if "already running" in str(exc):
+            print(f"termux-clip: {exc}", file=sys.stderr)
+            return 0
+        raise
     daemon.run()
     return 0
 

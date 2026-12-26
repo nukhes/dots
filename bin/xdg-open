@@ -10,25 +10,38 @@
 
 set -u
 
-if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
-    SYS_PREFIX="$PREFIX"
-elif [ -d /data/data/com.termux/files/usr ]; then
-    SYS_PREFIX="/data/data/com.termux/files/usr"
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+if command -v dots_init_xdg >/dev/null 2>&1; then
+    dots_init_xdg
+    SYS_PREFIX="$(dots_detect_prefix)"
+    DOC_TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
 else
-    SYS_PREFIX="/usr"
+    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+        SYS_PREFIX="$PREFIX"
+    elif [ -d /data/data/com.termux/files/usr ]; then
+        SYS_PREFIX="/data/data/com.termux/files/usr"
+    else
+        SYS_PREFIX="/usr"
+    fi
+    if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+        DOC_TMPDIR="$TMPDIR"
+    elif [ -d "$SYS_PREFIX/tmp" ]; then
+        DOC_TMPDIR="$SYS_PREFIX/tmp"
+    else
+        DOC_TMPDIR="/tmp"
+    fi
 fi
 
 SCRIPT_NAME="$(basename -- "$0")"
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 SELF_PATH="$SELF_DIR/$SCRIPT_NAME"
-if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
-    DOC_TMPDIR="$TMPDIR"
-elif [ -d "$SYS_PREFIX/tmp" ]; then
-    DOC_TMPDIR="$SYS_PREFIX/tmp"
+if command -v dots_canonical_path >/dev/null 2>&1; then
+    SELF_CANON="$(dots_canonical_path "$0")"
 else
-    DOC_TMPDIR="/tmp"
+    SELF_CANON="$SELF_PATH"
 fi
-DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR}"
+DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR/runtime-$(id -u)}"
 
 # Ensure XDG_DATA_DIRS includes $SYS_PREFIX/share so gio & xdg-mime find all
 # desktop entries and the shared-mime-info database.
@@ -122,8 +135,11 @@ detect_mime() {
         fi
     fi
     if command -v file >/dev/null 2>&1 && [ -e "$_dm_target" ]; then
-        file --brief --mime-type "$_dm_target" 2>/dev/null || printf 'application/octet-stream\n'
-        return 0
+        _dm_m="$(file -b --mime-type "$_dm_target" 2>/dev/null || file -b -i "$_dm_target" 2>/dev/null | sed 's/;.*//' || true)"
+        if [ -n "$_dm_m" ]; then
+            printf '%s\n' "$_dm_m"
+            return 0
+        fi
     fi
     printf 'application/octet-stream\n'
 }
@@ -149,12 +165,20 @@ find_system_xdg_open() {
     IFS=:
     for _fxo_dir in $PATH; do
         [ -n "$_fxo_dir" ] || _fxo_dir="."
-        [ "$_fxo_dir" = "$SELF_DIR" ] && continue
-        _fxo_cand="$_fxo_dir/xdg-open"
-        if [ -x "$_fxo_cand" ] && [ ! -d "$_fxo_cand" ] && [ "$_fxo_cand" != "$SELF_PATH" ]; then
-            case "$(readlink "$_fxo_cand" 2>/dev/null || true)" in
-                *termux-open*) continue ;;
-            esac
+        _fxo_cand="${_fxo_dir%/}/xdg-open"
+        if [ -x "$_fxo_cand" ] && [ ! -d "$_fxo_cand" ]; then
+            if command -v dots_canonical_path >/dev/null 2>&1; then
+                _fxo_canon="$(dots_canonical_path "$_fxo_cand")"
+            else
+                _fxo_canon="$_fxo_cand"
+            fi
+            [ "$_fxo_canon" = "$SELF_CANON" ] && continue
+            [ "$_fxo_cand" = "$SELF_PATH" ] && continue
+            if command -v readlink >/dev/null 2>&1; then
+                case "$(readlink "$_fxo_cand" 2>/dev/null || true)" in
+                    *termux-open*) continue ;;
+                esac
+            fi
             IFS="$_fxo_old_ifs"
             printf '%s\n' "$_fxo_cand"
             return 0
@@ -186,9 +210,8 @@ open_system() {
     exit 1
 }
 
-open_x11() {
+open_x11_one() {
     _ox_target="$1"
-    hydrate_session_env
 
     if command -v gio >/dev/null 2>&1; then
         if gio open "$_ox_target" >/dev/null 2>&1; then
@@ -215,11 +238,21 @@ open_x11() {
     fi
 
     if _ox_sys="$(find_system_xdg_open)"; then
-        exec "$_ox_sys" "$_ox_target"
+        "$_ox_sys" "$_ox_target"
+        return $?
     fi
 
     printf '%s: no X11 handler found for %s\n' "$SCRIPT_NAME" "$_ox_target" >&2
     return 1
+}
+
+open_x11() {
+    hydrate_session_env
+    _ox_rc=0
+    for _ox_item in "$@"; do
+        open_x11_one "$_ox_item" || _ox_rc=$?
+    done
+    return "$_ox_rc"
 }
 
 main() {
@@ -266,7 +299,7 @@ main() {
     fi
 
     case "$_m_mode" in
-        x11)     open_x11 "$_m_target" ;;
+        x11)     open_x11 "$@" ;;
         android) open_android "$@" ;;
         *)       open_system "$@" ;;
     esac

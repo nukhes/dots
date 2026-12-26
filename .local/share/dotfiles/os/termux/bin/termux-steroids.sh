@@ -1,7 +1,13 @@
 #!/bin/sh
-# Run with tsu (root)
+# termux-steroids.sh: Root-only Android/Termux performance tuning (use with tsu).
+# Strictly guarded to Android/Termux so it cannot mutate sysctls on Linux/BSD hosts.
 
 set -eu
+
+if [ ! -e /system/bin/getprop ] && [ -z "${TERMUX_VERSION:-}" ] && [ ! -d /data/data/com.termux/files/usr ]; then
+	printf 'termux-steroids: Android/Termux environment not detected; refusing to modify host kernel parameters\n' >&2
+	exit 1
+fi
 
 [ "$(id -u)" -eq 0 ] || { printf 'termux-steroids: must run as root (use tsu)\n' >&2; exit 1; }
 

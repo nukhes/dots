@@ -8,7 +8,7 @@
 #include "../slstatus.h"
 #include "../util.h"
 
-#if defined(__OpenBSD__) | defined(__FreeBSD__)
+#if defined(__OpenBSD__) || (defined(__FreeBSD__) && defined(USE_SNDIO))
 	#include <poll.h>
 	#include <sndio.h>
 	#include <stdlib.h>
@@ -184,10 +184,11 @@
 
 		return bprintf("%d", value);
 	}
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__) || defined(__APPLE__) || defined(__NetBSD__)
 	const char *
 	vol_perc(const char *card)
 	{
+		(void)card;
 		return NULL;
 	}
 #else

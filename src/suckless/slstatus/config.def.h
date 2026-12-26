@@ -68,6 +68,6 @@ static const struct arg args[] = {
 	/* function  format         argument */
 	{ ram_used,  " RAM %s/",    NULL },
 	{ ram_total, "%s | ",       NULL },
-	{ disk_free, "DSK %s | ",   "." },
+	{ disk_free, "DSK %s | ",   NULL },
 	{ datetime,  "%s ",         "%a %d/%m %H:%M" },
 };

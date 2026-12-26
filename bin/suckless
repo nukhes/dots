@@ -11,6 +11,9 @@
 
 set -eu
 
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
 SCRIPT_NAME="$(basename -- "$0")"
 SRC_ROOT="${SUCKLESS_SRC:-$HOME/src/suckless}"
 INSTALL_PREFIX="${SUCKLESS_PREFIX:-$HOME/.local}"
@@ -28,7 +31,7 @@ cleanup_workdir() {
         rm -rf "$WORK_DIR"
     fi
 }
-trap cleanup_workdir EXIT
+trap cleanup_workdir EXIT INT TERM HUP
 
 log() {
     printf '\033[1;32m==>\033[0m %s\n' "$1"
@@ -45,10 +48,18 @@ die() {
 
 init_workdir() {
     if [ -z "$WORK_DIR" ]; then
-        _iw_tmp="${TMPDIR:-/tmp}"
-        [ -d "$_iw_tmp" ] && [ -w "$_iw_tmp" ] || _iw_tmp="/tmp"
-        WORK_DIR="$_iw_tmp/${SCRIPT_NAME}.$$"
-        mkdir -p -m 0700 "$WORK_DIR"
+        if command -v dots_mktemp_dir >/dev/null 2>&1; then
+            WORK_DIR="$(dots_mktemp_dir "$SCRIPT_NAME")"
+        elif command -v mktemp >/dev/null 2>&1; then
+            _iw_tmp="${TMPDIR:-/tmp}"
+            [ -d "$_iw_tmp" ] && [ -w "$_iw_tmp" ] || _iw_tmp="/tmp"
+            WORK_DIR="$(mktemp -d "${_iw_tmp%/}/${SCRIPT_NAME}.XXXXXX")"
+        else
+            _iw_tmp="${TMPDIR:-/tmp}"
+            [ -d "$_iw_tmp" ] && [ -w "$_iw_tmp" ] || _iw_tmp="/tmp"
+            WORK_DIR="${_iw_tmp%/}/${SCRIPT_NAME}.$$"
+            (umask 077 && mkdir "$WORK_DIR")
+        fi
     fi
 }
 
@@ -295,21 +306,27 @@ int main(void) { return 0; }' \
     ST_INCS="$(dedup_flags "$X11_CFLAGS $XFT_CFLAGS")"
     ST_LIBS="$(dedup_flags "$EXTRA_ST_LIBS $X11_LIBS $XFT_LIBS")"
     SLSTATUS_LIBS="$X11_LIBS"
+    SLSTATUS_EXTRA_CPPFLAGS=""
     case "$HOST_OS" in
         openbsd)
             probe_cc_lib -lsndio && SLSTATUS_LIBS="$SLSTATUS_LIBS -lsndio"
             ;;
         freebsd)
             probe_cc_lib -lkvm && SLSTATUS_LIBS="$SLSTATUS_LIBS -lkvm"
-            probe_cc_lib -lsndio && SLSTATUS_LIBS="$SLSTATUS_LIBS -lsndio"
+            if probe_cc_compile '#include <sndio.h>
+int main(void) { return 0; }' "$X11_CFLAGS" "-lsndio"; then
+                SLSTATUS_LIBS="$SLSTATUS_LIBS -lsndio"
+                SLSTATUS_EXTRA_CPPFLAGS="-DUSE_SNDIO"
+            fi
             ;;
     esac
     SLSTATUS_LIBS="$(dedup_flags "$SLSTATUS_LIBS")"
 
-    # BSDs need _BSD_SOURCE in st for openpty/termios declarations
+    # OpenBSD/NetBSD need _BSD_SOURCE in st; FreeBSD uses __BSD_VISIBLE with _XOPEN_SOURCE=600
     ST_EXTRA_CPPFLAGS=""
     case "$HOST_OS" in
-        *bsd*) ST_EXTRA_CPPFLAGS="-D_BSD_SOURCE" ;;
+        openbsd|netbsd) ST_EXTRA_CPPFLAGS="-D_BSD_SOURCE" ;;
+        freebsd|dragonfly) ST_EXTRA_CPPFLAGS="-D__BSD_VISIBLE=1" ;;
     esac
 
     # Verify core X11/Xft headers are actually usable before building
@@ -335,7 +352,10 @@ validate_tool() {
 
 sync_config_if_needed() {
     _sc_dir="$1"
-    if [ "$OPT_SYNC_CONFIG" -eq 1 ] && [ -f "$_sc_dir/config.def.h" ]; then
+    [ -f "$_sc_dir/config.def.h" ] || return 0
+    if [ "$OPT_SYNC_CONFIG" -eq 1 ] || [ ! -f "$_sc_dir/config.h" ]; then
+        cp -f "$_sc_dir/config.def.h" "$_sc_dir/config.h"
+    elif [ -n "$(find "$_sc_dir/config.def.h" -newer "$_sc_dir/config.h" 2>/dev/null || true)" ]; then
         cp -f "$_sc_dir/config.def.h" "$_sc_dir/config.h"
     fi
 }
@@ -388,8 +408,8 @@ build_tool() {
             _bt_ver="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*//p' "$_bt_dir/config.mk" | head -n 1)"
             "$BUILD_MAKE" -C "$_bt_dir" \
                 CC="$BUILD_CC" \
-                CPPFLAGS="$X11_CFLAGS -D_DEFAULT_SOURCE -DVERSION=\\\"${_bt_ver:-1.1}\\\"" \
-                LDFLAGS="" \
+                CPPFLAGS="$X11_CFLAGS -D_DEFAULT_SOURCE $SLSTATUS_EXTRA_CPPFLAGS -DVERSION=\\\"${_bt_ver:-1.1}\\\"" \
+                LDFLAGS="${LDFLAGS:-}" \
                 LDLIBS="$SLSTATUS_LIBS" \
                 all
             ;;
@@ -439,13 +459,16 @@ install_tool() {
             install_binary "$_it_dir/st" "$_it_bin_dir/st" 0
             if [ "$OPT_NO_TERMINFO" -eq 0 ] && [ -f "$_it_dir/st.info" ] && \
                command -v tic >/dev/null 2>&1; then
-                if [ -z "${TERMINFO:-}" ] && [ "$HOST_OS" != "termux-android" ]; then
+                if [ -n "${TERMINFO:-}" ] && [ -w "$TERMINFO" ]; then
+                    tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
+                        warn "tic failed to install st.info into $TERMINFO"
+                elif [ "$HOST_OS" = "termux-android" ] && [ -w "$SYS_PREFIX/share/terminfo" ]; then
+                    tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
+                        warn "tic failed to install st.info"
+                else
                     mkdir -p "$HOME/.terminfo"
                     TERMINFO="$HOME/.terminfo" tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
                         warn "tic failed to install st.info into $HOME/.terminfo"
-                else
-                    tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
-                        warn "tic failed to install st.info"
                 fi
             fi
             ;;

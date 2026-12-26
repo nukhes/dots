@@ -1,52 +1,48 @@
 #!/bin/sh
-# termux-dwm.sh: POSIX managed X11 + D-Bus + PulseAudio + GPU stack + dwm
-# session supervisor for Termux:X11.
+# termux-dwm.sh: POSIX managed Termux:X11 + D-Bus + PulseAudio + GPU stack + dwm
+# session supervisor (Termux/Android platform overlay).
 #
-# Requires only POSIX sh utilities plus termux-x11 and dwm.
-# GPU probing, backend selection, and auditing are delegated to ~/bin/gpu-stack.
+# GPU probing/env/audit is delegated to ~/bin/gpu-stack.
+# Inner X11 session lifecycle is shared with Linux/BSD via ~/bin/dwm-session.
 
 set -u
 
-# ---------------------------------------------------------------------------
-# Paths & XDG session environment (no hardcoded user/device assumptions)
-# ---------------------------------------------------------------------------
-if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
-    SYS_PREFIX="$PREFIX"
-elif [ -d /data/data/com.termux/files/usr ]; then
-    SYS_PREFIX="/data/data/com.termux/files/usr"
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
+if command -v dots_init_env >/dev/null 2>&1; then
+    dots_init_env
+    SYS_PREFIX="$(dots_detect_prefix)"
+    TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
 else
-    SYS_PREFIX="/usr"
+    SYS_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+    TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
 fi
+export TMPDIR
 
 SCRIPT_NAME="$(basename -- "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_NAME"
-GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
-X11_PREFS_BIN="${X11_PREFS_BIN:-$SCRIPT_DIR/termux-x11-prefs}"
 
-case ":$PATH:" in
-    *":$HOME/bin:"*) ;;
-    *) PATH="$HOME/bin:$PATH" ;;
-esac
-case ":$PATH:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) PATH="$HOME/.local/bin:$PATH" ;;
-esac
-export PATH
+resolve_helper() {
+    _rh_override="$1"
+    _rh_name="$2"
+    if [ -n "$_rh_override" ]; then
+        printf '%s\n' "$_rh_override"
+    elif [ -x "$HOME/bin/$_rh_name" ]; then
+        printf '%s\n' "$HOME/bin/$_rh_name"
+    elif command -v "$_rh_name" >/dev/null 2>&1; then
+        command -v "$_rh_name"
+    else
+        printf '%s\n' "$SCRIPT_DIR/$_rh_name"
+    fi
+}
 
-if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
-    :
-elif [ -d "$SYS_PREFIX/tmp" ]; then
-    TMPDIR="$SYS_PREFIX/tmp"
-else
-    TMPDIR="/tmp"
-fi
-export TMPDIR
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$TMPDIR}"
-export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
-export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+GPU_STACK_BIN="$(resolve_helper "${GPU_STACK_BIN:-}" "gpu-stack")"
+X11_PREFS_BIN="$(resolve_helper "${X11_PREFS_BIN:-}" "termux-x11-prefs")"
+CLIPBOARD_BIN="$(resolve_helper "${CLIPBOARD_BIN:-}" "termux-clip")"
+DWM_SESSION_BIN="$(resolve_helper "${DWM_SESSION_BIN:-}" "dwm-session")"
+SLSTATUS_BIN="${SLSTATUS_BIN:-$(command -v slstatus 2>/dev/null || printf '%s\n' "$HOME/.local/bin/slstatus")}"
 
 export XDG_SESSION_TYPE="x11"
 export XDG_CURRENT_DESKTOP="dwm"
@@ -58,17 +54,18 @@ case ":${XDG_DATA_DIRS:-}:" in
 esac
 
 if [ -z "${BROWSER:-}" ]; then
-    if command -v chromium-browser >/dev/null 2>&1; then
-        BROWSER="chromium-browser"
-    else
-        BROWSER="chromium"
-    fi
+    for _br in chromium-browser chromium firefox librewolf; do
+        if command -v "$_br" >/dev/null 2>&1; then
+            BROWSER="$_br"
+            break
+        fi
+    done
+    BROWSER="${BROWSER:-chromium}"
 fi
 export BROWSER
 export TERMINAL="${TERMINAL:-st}"
 export EDITOR="${EDITOR:-nvim}"
 export VISUAL="${VISUAL:-nvim}"
-
 export LANG="${LANG:-en_US.UTF-8}"
 export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
 
@@ -88,19 +85,15 @@ if [ "$DWM_DARK_THEME" = "true" ]; then
     export COLORFGBG="${COLORFGBG:-15;0}"
 fi
 
-# Display fullscreen & native-resolution HiDPI scaling (resolved in resolve_display_scaling)
+# Display fullscreen & native-resolution HiDPI scaling
 DWM_FULLSCREEN_EXPLICIT=0
-if [ "${DWM_FULLSCREEN+set}" = "set" ]; then
-    DWM_FULLSCREEN_EXPLICIT=1
-fi
+[ "${DWM_FULLSCREEN+set}" = "set" ] && DWM_FULLSCREEN_EXPLICIT=1
 DWM_FULLSCREEN="${DWM_FULLSCREEN:-true}"
 DWM_X11_PROFILE="${DWM_X11_PROFILE:-}"
 DWM_SCALE="${DWM_SCALE:-auto}"
 DWM_DPI="${DWM_DPI:-}"
-DWM_ST_FONT="${DWM_ST_FONT:-monospace:size=10:antialias=true:autohint=false}"
 DWM_EXIT_ON_APP_CLOSE="${DWM_EXIT_ON_APP_CLOSE:-true}"
 DWM_START_KEYRING="${DWM_START_KEYRING:-true}"
-export DWM_ST_FONT
 
 DISPLAY_SCALE="${DWM_EFFECTIVE_SCALE:-1}"
 X11_DPI="${DWM_EFFECTIVE_DPI:-96}"
@@ -114,6 +107,7 @@ SOCKET_FILE="$SOCKET_DIR/X${DISPLAY_NUM}"
 LOCK_FILE="$TMPDIR/.X${DISPLAY_NUM}-lock"
 LOG_DIR="$XDG_STATE_HOME/dwm"
 LOG_FILE="$LOG_DIR/session.log"
+SUP_LOCK_DIR="$XDG_RUNTIME_DIR/dwm-supervisor-${DISPLAY_NUM}.lock"
 PID_FILE="$XDG_RUNTIME_DIR/dwm-session-${DISPLAY_NUM}.pid"
 PGID_FILE="$XDG_RUNTIME_DIR/dwm-session-${DISPLAY_NUM}.pgid"
 X11_PID_FILE="$XDG_RUNTIME_DIR/dwm-x11-${DISPLAY_NUM}.pid"
@@ -124,11 +118,8 @@ X11_PROFILE_FILE="$XDG_RUNTIME_DIR/dwm-x11-profile-${DISPLAY_NUM}"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
 APP_LOG_FIFO="$XDG_RUNTIME_DIR/dwm-x11log-${DISPLAY_NUM}.fifo"
 VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
-SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/.local/bin/slstatus}"
-CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
 CLIP_SOCKET="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
 
-# Runtime state (supervisor process)
 X11_WATCHER_PID=""
 APP_WATCHER_PID=""
 LOGCAT_PID=""
@@ -138,9 +129,10 @@ SESSION_PID=""
 VIRGL_PID=""
 STARTED_PULSE=0
 CLEANED_UP=0
+HAS_LOCK=0
 
 # ---------------------------------------------------------------------------
-# Logging & process helpers (strictly POSIX)
+# Logging & portable process helpers
 # ---------------------------------------------------------------------------
 log() {
     printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$1" >>"$LOG_FILE"
@@ -152,18 +144,42 @@ die() {
 }
 
 sh_quote() {
-    printf "'"
-    printf '%s' "$1" | sed "s/'/'\\\\''/g"
-    printf "'"
+    if command -v dots_sh_quote >/dev/null 2>&1; then
+        dots_sh_quote "$1"
+    else
+        printf "'"
+        printf '%s' "$1" | sed "s/'/'\\\\''/g"
+        printf "'"
+    fi
+}
+
+sleep_short() {
+    if command -v dots_sleep >/dev/null 2>&1; then
+        dots_sleep "$1"
+    else
+        sleep 1
+    fi
 }
 
 run_with_timeout() {
-    _rwt_sec="$1"
-    shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout -k 1 "$_rwt_sec" "$@"
+    if command -v dots_run_timeout >/dev/null 2>&1; then
+        dots_run_timeout "$@"
     else
-        "$@"
+        _rwt_s="$1"; shift
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "$_rwt_s" "$@"
+        else
+            "$@"
+        fi
+    fi
+}
+
+read_pid_file() {
+    if command -v dots_read_pid >/dev/null 2>&1; then
+        dots_read_pid "$1"
+    elif [ -r "$1" ]; then
+        IFS= read -r _rpf_val <"$1" || _rpf_val=""
+        printf '%s\n' "$_rpf_val"
     fi
 }
 
@@ -171,8 +187,7 @@ usage() {
     cat <<EOF
 Usage: $SCRIPT_NAME [OPTION]
 
-Start a managed POSIX X11 + D-Bus + PulseAudio + GPU stack + status bar + dwm
-session on Termux:X11.
+Start a managed POSIX Termux:X11 + D-Bus + PulseAudio + GPU stack + status bar + dwm session.
 
 Options:
   -b, --bg            Launch the managed session detached in the background
@@ -183,34 +198,32 @@ Options:
   -s, --status        Show current session, audio, preferences, and GPU stack status
   -a, --audit         Run a live graphics stack audit against the active display
   -h, --help          Show this help message
-
-Environment overrides:
-  DWM_DISPLAY            X11 display number (default: 0)
-  DWM_X11_PROFILE        Termux:X11 preference profile (default: ~/.config/termux-x11/default-profile or desktop)
-  DWM_FULLSCREEN         true | false for Termux:X11 immersive fullscreen (overrides profile)
-  DWM_SCALE              auto | scale factor e.g. 1.5, 1.75, 2 (default: auto)
-  DWM_DPI                Explicit X11/Xft DPI override (e.g. 144, 168, 192; overrides DWM_SCALE)
-  DWM_ST_FONT            Font spec for ~/bin/st wrapper (default: monospace:size=10:antialias=true:autohint=false)
-  DWM_GPU_MODE           auto | native | turnip | zink | virgl | swrast (default: auto)
-  DWM_VIRGL_BACKEND      auto | native | angle-vulkan | angle-gl (default: auto)
-  DWM_VK_ICD             Explicit Vulkan ICD JSON manifest override
-  DWM_SKIP_X11_PREFS     Set to 1 to skip applying termux-x11 preferences
-  DWM_EXIT_ON_APP_CLOSE  true | false to end session when Termux:X11 app closes (default: true)
-  DWM_START_KEYRING      true | false to pre-start gnome-keyring secrets daemon (default: true)
-  NO_AT_BRIDGE           1 | 0 to disable GTK/Chromium AT-SPI accessibility bus (default: 1)
-  CHROMIUM_USER_FLAGS    Override automatic Chromium GPU/scale flags
-  SLSTATUS_BIN           Status bar executable (default: \$HOME/.local/bin/slstatus or slstatus in PATH)
-  CLIPBOARD_BIN          Clipboard bridge executable (default: \$HOME/bin/termux-clip)
-  X11_PREFS_BIN          Preference reconciler executable (default: \$HOME/bin/termux-x11-prefs)
-  TERMUX_CLIP_SYNC_PRIMARY
-                         1 | 0 to mirror X11 PRIMARY <-> CLIPBOARD (default: 1)
 EOF
 }
 
-read_pid_file() {
-    if [ -r "$1" ]; then
-        IFS= read -r _rpf_val <"$1" || _rpf_val=""
-        printf '%s\n' "$_rpf_val"
+acquire_supervisor_lock() {
+    if (umask 077 && mkdir "$SUP_LOCK_DIR" 2>/dev/null); then
+        printf '%s\n' "$$" >"$SUP_LOCK_DIR/pid"
+        HAS_LOCK=1
+        return 0
+    fi
+    _asl_pid="$(read_pid_file "$SUP_LOCK_DIR/pid")"
+    if [ -n "$_asl_pid" ] && [ "$_asl_pid" != "$$" ] && kill -0 "$_asl_pid" 2>/dev/null; then
+        stop_existing_session 0
+    fi
+    rm -rf "$SUP_LOCK_DIR" 2>/dev/null || :
+    if (umask 077 && mkdir "$SUP_LOCK_DIR" 2>/dev/null); then
+        printf '%s\n' "$$" >"$SUP_LOCK_DIR/pid"
+        HAS_LOCK=1
+        return 0
+    fi
+    die "another supervisor is starting on $DISPLAY ($SUP_LOCK_DIR)"
+}
+
+release_supervisor_lock() {
+    if [ "$HAS_LOCK" -eq 1 ]; then
+        rm -rf "$SUP_LOCK_DIR" 2>/dev/null || :
+        HAS_LOCK=0
     fi
 }
 
@@ -220,7 +233,7 @@ wait_pid_exit() {
     _wpe_i=0
     while [ "$_wpe_i" -lt "$_wpe_max" ]; do
         kill -0 "$_wpe_pid" 2>/dev/null || return 0
-        sleep 0.1
+        sleep_short 0.1
         _wpe_i=$((_wpe_i + 1))
     done
     return 1
@@ -232,7 +245,7 @@ wait_pgid_exit() {
     _wpge_i=0
     while [ "$_wpge_i" -lt "$_wpge_max" ]; do
         kill -0 "-$_wpge_pgid" 2>/dev/null || return 0
-        sleep 0.1
+        sleep_short 0.1
         _wpge_i=$((_wpge_i + 1))
     done
     return 1
@@ -269,149 +282,13 @@ stop_termux_x11_app() {
 }
 
 # ---------------------------------------------------------------------------
-# Native-resolution HiDPI scaling (no framebuffer downscaling / zero blur)
+# Native-resolution HiDPI scaling (delegated to shared env.sh)
 # ---------------------------------------------------------------------------
 resolve_display_scaling() {
-    _rds_dpi=""
-    _rds_scale=""
-    _rds_reason=""
-
-    if [ -n "${DWM_DPI:-}" ]; then
-        case "$DWM_DPI" in
-            *[!0-9]*|"")
-                log "Warning: ignoring invalid DWM_DPI='$DWM_DPI'"
-                ;;
-            *)
-                if [ "$DWM_DPI" -ge 72 ] && [ "$DWM_DPI" -le 480 ]; then
-                    _rds_dpi="$DWM_DPI"
-                    _rds_scale="$(awk -v d="$_rds_dpi" 'BEGIN {
-                        s = d / 96.0;
-                        out = sprintf("%.2f", s);
-                        sub(/\.?0+$/, "", out);
-                        print out;
-                    }')"
-                    _rds_reason="explicit DWM_DPI=$_rds_dpi"
-                fi
-                ;;
-        esac
-    fi
-
-    if [ -z "$_rds_dpi" ] && [ -n "${DWM_SCALE:-}" ] && [ "$DWM_SCALE" != "auto" ]; then
-        _rds_valid="$(awk -v s="$DWM_SCALE" 'BEGIN {
-            if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s + 0 >= 0.75 && s + 0 <= 4.0) {
-                out = sprintf("%.2f", s + 0);
-                sub(/\.?0+$/, "", out);
-                print out;
-            }
-        }')"
-        if [ -n "$_rds_valid" ]; then
-            _rds_scale="$_rds_valid"
-            _rds_dpi="$(awk -v s="$_rds_scale" 'BEGIN { printf "%d", int(96.0 * s + 0.5) }')"
-            _rds_reason="explicit DWM_SCALE=$_rds_scale"
-        else
-            log "Warning: ignoring invalid DWM_SCALE='$DWM_SCALE'"
-        fi
-    fi
-
-    if [ -z "$_rds_dpi" ]; then
-        _rds_lcd=""
-        if command -v getprop >/dev/null 2>&1; then
-            _rds_lcd="$(getprop ro.sf.lcd_density 2>/dev/null | tr -d '\r' || true)"
-        fi
-        case "$_rds_lcd" in
-            *[!0-9]*|"")
-                _rds_lcd=""
-                ;;
-        esac
-
-        if [ -n "$_rds_lcd" ]; then
-            # Map Android panel density to clean integer/half-step HiDPI scale
-            # at native framebuffer resolution (e.g. 240 density -> 2x / 192 DPI).
-            if [ "$_rds_lcd" -ge 400 ]; then
-                _rds_scale="3"
-                _rds_dpi="288"
-            elif [ "$_rds_lcd" -ge 220 ]; then
-                _rds_scale="2"
-                _rds_dpi="192"
-            elif [ "$_rds_lcd" -ge 170 ]; then
-                _rds_scale="1.5"
-                _rds_dpi="144"
-            else
-                _rds_scale="1"
-                _rds_dpi="96"
-            fi
-            _rds_reason="auto from Android ro.sf.lcd_density=$_rds_lcd"
-        elif [ -r "$HOME/.Xresources" ]; then
-            _rds_xr="$(sed -n 's/^[[:space:]]*Xft\.dpi[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$HOME/.Xresources" | head -n 1)"
-            if [ -n "$_rds_xr" ] && [ "$_rds_xr" -ge 72 ] && [ "$_rds_xr" -le 480 ]; then
-                _rds_dpi="$_rds_xr"
-                _rds_scale="$(awk -v d="$_rds_dpi" 'BEGIN {
-                    s = d / 96.0;
-                    out = sprintf("%.2f", s);
-                    sub(/\.?0+$/, "", out);
-                    print out;
-                }')"
-                _rds_reason="from ~/.Xresources Xft.dpi=$_rds_dpi"
-            fi
-        fi
-    fi
-
-    if [ -z "$_rds_dpi" ]; then
-        _rds_scale="1"
-        _rds_dpi="96"
-        _rds_reason="default 1x (96 DPI)"
-    fi
-
-    DISPLAY_SCALE="$_rds_scale"
-    X11_DPI="$_rds_dpi"
-    DISPLAY_SCALE_REASON="$_rds_reason"
-
-    # GTK3 on X11: GDK_SCALE must be an integer, and GTK3 multiplies text by
-    # GDK_SCALE * GDK_DPI_SCALE * (Xft.dpi / 96). Setting GDK_DPI_SCALE = 1 / GDK_SCALE
-    # keeps widgets at integer HiDPI scale while text scales exactly to Xft.dpi / 96
-    # with zero double-scaling.
-    _rds_gdk_scale="$(awk -v s="$DISPLAY_SCALE" 'BEGIN {
-        v = s + 0;
-        if (v <= 1.25) { print 1; }
-        else {
-            c = int(v);
-            if (v > c) c++;
-            print c;
-        }
-    }')"
-    _rds_gdk_dpi_scale="$(awk -v g="$_rds_gdk_scale" 'BEGIN {
-        if (g <= 1) { print 1; }
-        else {
-            out = sprintf("%.4f", 1.0 / g);
-            sub(/\.?0+$/, "", out);
-            print out;
-        }
-    }')"
-    _rds_cursor="$(awk -v s="$DISPLAY_SCALE" 'BEGIN { printf "%d", int(24.0 * s + 0.5) }')"
-
-    export GDK_SCALE="$_rds_gdk_scale"
-    export GDK_DPI_SCALE="$_rds_gdk_dpi_scale"
-    export QT_ENABLE_HIGHDPI_SCALING="1"
-    export QT_AUTO_SCREEN_SCALE_FACTOR="0"
-    export QT_SCALE_FACTOR="$DISPLAY_SCALE"
-    export QT_FONT_DPI="96"
-    export XCURSOR_SIZE="$_rds_cursor"
-    export DWM_EFFECTIVE_SCALE="$DISPLAY_SCALE"
-    export DWM_EFFECTIVE_DPI="$X11_DPI"
-}
-
-load_xresources() {
-    command -v xrdb >/dev/null 2>&1 || return 0
-    if [ -f "$HOME/.Xresources" ]; then
-        if command -v cpp >/dev/null 2>&1 && grep -q '^[[:space:]]*#' "$HOME/.Xresources" 2>/dev/null; then
-            xrdb -merge "$HOME/.Xresources" >>"$LOG_FILE" 2>&1 || :
-        else
-            xrdb -nocpp -merge "$HOME/.Xresources" >>"$LOG_FILE" 2>&1 || :
-        fi
-    fi
-    # Sync active Xft.dpi and Xcursor.size with resolved session scale
-    printf 'Xft.dpi: %s\nXcursor.size: %s\n' "$X11_DPI" "$XCURSOR_SIZE" | \
-        xrdb -nocpp -merge >>"$LOG_FILE" 2>&1 || :
+    dots_resolve_display_scaling
+    export GDK_SCALE GDK_DPI_SCALE QT_ENABLE_HIGHDPI_SCALING \
+           QT_AUTO_SCREEN_SCALE_FACTOR QT_SCALE_FACTOR QT_FONT_DPI \
+           XCURSOR_SIZE DWM_EFFECTIVE_SCALE DWM_EFFECTIVE_DPI
 }
 
 # ---------------------------------------------------------------------------
@@ -444,7 +321,6 @@ apply_gpu_env() {
 
     eval "$_age_script"
 
-    # Append HiDPI device scale factor to Chromium flags unless already explicitly set
     if [ "${DISPLAY_SCALE:-1}" != "1" ]; then
         case " ${CHROMIUM_USER_FLAGS:-} " in
             *" --force-device-scale-factor="*) ;;
@@ -455,7 +331,6 @@ apply_gpu_env() {
         esac
     fi
 
-    # Append global dark color scheme preference to Chromium unless explicitly disabled
     if [ "${DWM_DARK_THEME:-true}" = "true" ]; then
         case " ${CHROMIUM_USER_FLAGS:-} " in
             *" --force-dark-mode "*) ;;
@@ -466,37 +341,61 @@ apply_gpu_env() {
         esac
     fi
 
-    # Persist auditable runtime environment snapshot for external shells / --audit
-    umask 077
-    {
-        printf '# Active dwm GPU & HiDPI stack snapshot for DISPLAY=%s\n' "$DISPLAY"
-        printf 'export DISPLAY=%s\n' "$(sh_quote "$DISPLAY")"
-        printf '%s\n' "$_age_script"
-        printf 'export CHROMIUM_USER_FLAGS=%s\n' "$(sh_quote "${CHROMIUM_USER_FLAGS:-}")"
-        printf 'export GDK_SCALE=%s\n' "$(sh_quote "$GDK_SCALE")"
-        printf 'export GDK_DPI_SCALE=%s\n' "$(sh_quote "$GDK_DPI_SCALE")"
-        printf 'export QT_ENABLE_HIGHDPI_SCALING=%s\n' "$(sh_quote "$QT_ENABLE_HIGHDPI_SCALING")"
-        printf 'export QT_AUTO_SCREEN_SCALE_FACTOR=%s\n' "$(sh_quote "$QT_AUTO_SCREEN_SCALE_FACTOR")"
-        printf 'export QT_SCALE_FACTOR=%s\n' "$(sh_quote "$QT_SCALE_FACTOR")"
-        printf 'export QT_FONT_DPI=%s\n' "$(sh_quote "$QT_FONT_DPI")"
-        printf 'export XCURSOR_SIZE=%s\n' "$(sh_quote "$XCURSOR_SIZE")"
-        printf 'export DWM_EFFECTIVE_SCALE=%s\n' "$(sh_quote "$DISPLAY_SCALE")"
-        printf 'export DWM_EFFECTIVE_DPI=%s\n' "$(sh_quote "$X11_DPI")"
-    } >"$GPU_ENV_FILE"
+    # Confine umask 077 to subshell so child session processes keep standard umask
+    (
+        umask 077
+        {
+            printf '# Active dwm GPU & HiDPI stack snapshot for DISPLAY=%s\n' "$DISPLAY"
+            printf 'export DISPLAY=%s\n' "$(sh_quote "$DISPLAY")"
+            printf '%s\n' "$_age_script"
+            printf 'export CHROMIUM_USER_FLAGS=%s\n' "$(sh_quote "${CHROMIUM_USER_FLAGS:-}")"
+            printf 'export GDK_SCALE=%s\n' "$(sh_quote "$GDK_SCALE")"
+            printf 'export GDK_DPI_SCALE=%s\n' "$(sh_quote "$GDK_DPI_SCALE")"
+            printf 'export QT_ENABLE_HIGHDPI_SCALING=%s\n' "$(sh_quote "$QT_ENABLE_HIGHDPI_SCALING")"
+            printf 'export QT_AUTO_SCREEN_SCALE_FACTOR=%s\n' "$(sh_quote "$QT_AUTO_SCREEN_SCALE_FACTOR")"
+            printf 'export QT_SCALE_FACTOR=%s\n' "$(sh_quote "$QT_SCALE_FACTOR")"
+            printf 'export QT_FONT_DPI=%s\n' "$(sh_quote "$QT_FONT_DPI")"
+            printf 'export XCURSOR_SIZE=%s\n' "$(sh_quote "$XCURSOR_SIZE")"
+            printf 'export DWM_EFFECTIVE_SCALE=%s\n' "$(sh_quote "$DISPLAY_SCALE")"
+            printf 'export DWM_EFFECTIVE_DPI=%s\n' "$(sh_quote "$X11_DPI")"
+        } >"$GPU_ENV_FILE"
+    )
 }
 
 start_virgl_bridge() {
-    _svb_cmd="$("$GPU_STACK_BIN" virgl-cmd --virgl-backend "${DWM_VIRGL_BACKEND:-auto}" 2>>"$LOG_FILE" || true)"
-    if [ -z "$_svb_cmd" ]; then
-        log "Warning: VirGL server command resolution failed"
+    _svb_bin=""
+    if command -v virgl_test_server_android >/dev/null 2>&1; then
+        _svb_bin="$(command -v virgl_test_server_android)"
+    elif command -v virgl_test_server >/dev/null 2>&1; then
+        _svb_bin="$(command -v virgl_test_server)"
+    else
+        log "Warning: VirGL server binary not found"
         return 1
     fi
 
+    _svb_help="$("$_svb_bin" -? 2>&1 || true)"
+    set --
+    case "${DWM_VIRGL_BACKEND:-auto}" in
+        angle-vulkan)
+            if printf '%s\n' "$_svb_help" | grep -q -- '--angle-vulkan'; then
+                set -- --angle-vulkan
+            elif printf '%s\n' "$_svb_help" | grep -q -- '--use-angle'; then
+                set -- --use-angle
+            fi
+            ;;
+        angle-gl)
+            if printf '%s\n' "$_svb_help" | grep -q -- '--angle-gl'; then
+                set -- --angle-gl
+            fi
+            ;;
+    esac
+    if [ -n "${GPU_VIRGL_SOCKET:-}" ] && printf '%s\n' "$_svb_help" | grep -q -- '--socket-path'; then
+        set -- "$@" --socket-path "$GPU_VIRGL_SOCKET"
+    fi
+
     rm -f "$VIRGL_SOCKET"
-    log "Starting VirGL bridge: $_svb_cmd"
-    # Word-splitting on $_svb_cmd is intentional (binary + validated CLI flags)
-    # shellcheck disable=SC2086
-    $_svb_cmd >>"$LOG_FILE" 2>&1 </dev/null &
+    log "Starting VirGL bridge: $_svb_bin $*"
+    "$_svb_bin" "$@" >>"$LOG_FILE" 2>&1 </dev/null &
     VIRGL_PID=$!
     printf '%s\n' "$VIRGL_PID" >"$VIRGL_PID_FILE"
 
@@ -506,10 +405,8 @@ start_virgl_bridge() {
             log "VirGL bridge ready (pid $VIRGL_PID, socket $VIRGL_SOCKET)"
             return 0
         fi
-        if ! kill -0 "$VIRGL_PID" 2>/dev/null; then
-            break
-        fi
-        sleep 0.1
+        kill -0 "$VIRGL_PID" 2>/dev/null || break
+        sleep_short 0.1
         _svb_i=$((_svb_i + 1))
     done
 
@@ -566,14 +463,14 @@ kill_pulse_daemon() {
             rm -f "$PULSE_RUNTIME_PATH/pid" "$PULSE_RUNTIME_PATH/native"
             return 0
         fi
-        sleep 0.1
+        sleep_short 0.1
         _kpd_i=$((_kpd_i + 1))
     done
 
     if [ -n "$_kpd_pid" ] && kill -0 "$_kpd_pid" 2>/dev/null; then
         terminate_pid "$_kpd_pid" 10
-    else
-        pkill -9 -x pulseaudio >/dev/null 2>&1 || :
+    elif command -v pkill >/dev/null 2>&1; then
+        pkill -9 -u "$(id -u)" -x pulseaudio >/dev/null 2>&1 || :
     fi
     rm -f "$PULSE_RUNTIME_PATH/pid" "$PULSE_RUNTIME_PATH/native"
 }
@@ -582,7 +479,7 @@ start_audio() {
     command -v pulseaudio >/dev/null 2>&1 || return 0
 
     export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
-    mkdir -p "$PULSE_RUNTIME_PATH"
+    mkdir -p -m 0700 "$PULSE_RUNTIME_PATH"
 
     if pulse_is_healthy; then
         export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
@@ -590,7 +487,8 @@ start_audio() {
         return 0
     fi
 
-    if pulseaudio --check >/dev/null 2>&1 || pgrep -x pulseaudio >/dev/null 2>&1; then
+    if pulseaudio --check >/dev/null 2>&1 || \
+       (command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x pulseaudio >/dev/null 2>&1); then
         log "Detected unresponsive PulseAudio daemon; restarting cleanly..."
         kill_pulse_daemon
     fi
@@ -601,7 +499,7 @@ start_audio() {
         _sa_i=0
         while [ "$_sa_i" -lt 30 ]; do
             pulse_is_healthy && break
-            sleep 0.1
+            sleep_short 0.1
             _sa_i=$((_sa_i + 1))
         done
     else
@@ -675,25 +573,20 @@ stop_existing_session() {
         rm -f "$LOGCAT_PID_FILE"
     fi
 
-    if [ "$_ses_stopped" -eq 0 ]; then
-        _ses_orphan=0
-        if pgrep -x "dwm" >/dev/null 2>&1 || \
-           pgrep -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1; then
-            _ses_orphan=1
-        fi
-
-        if [ "$_ses_orphan" -eq 1 ]; then
-            pkill -TERM -x "dwm" >/dev/null 2>&1 || :
-            sleep 0.3
-            pkill -KILL -x "dwm" >/dev/null 2>&1 || :
-            pkill -TERM -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1 || :
-            pkill -TERM -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || :
-            sleep 0.2
-            pkill -KILL -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || :
+    if [ "$_ses_stopped" -eq 0 ] && command -v pgrep >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
+        _ses_uid="$(id -u)"
+        if pgrep -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || \
+           pgrep -u "$_ses_uid" -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1; then
+            pkill -TERM -u "$_ses_uid" -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1 || :
+            pkill -TERM -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || :
+            sleep_short 0.2
+            pkill -KILL -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || :
             stop_termux_x11_app
         elif [ "$_ses_force_app" -eq 1 ]; then
             stop_termux_x11_app
         fi
+    elif [ "$_ses_force_app" -eq 1 ]; then
+        stop_termux_x11_app
     fi
 
     rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$X11_PROFILE_FILE" "$EVENT_FIFO" "$APP_LOG_FIFO" \
@@ -714,7 +607,6 @@ cleanup() {
 
     log "Shutting down dwm session gracefully..."
 
-    # 0. Stop Termux:X11 app-close logcat watcher first so its FIFO closes cleanly
     if [ -z "$LOGCAT_PID" ] && [ -r "$LOGCAT_PID_FILE" ]; then
         LOGCAT_PID="$(read_pid_file "$LOGCAT_PID_FILE")"
     fi
@@ -725,17 +617,20 @@ cleanup() {
     [ -n "$APP_WATCHER_PID" ] && terminate_pid "$APP_WATCHER_PID" 5
     APP_WATCHER_PID=""
 
-    # 1. Stop desktop session & all child apps first while X11 is still alive
     if [ -z "$SESSION_PID" ] && [ -r "$PGID_FILE" ]; then
         SESSION_PID="$(read_pid_file "$PGID_FILE")"
     fi
     if [ -n "$SESSION_PID" ]; then
         if kill -0 "$SESSION_PID" 2>/dev/null || kill -0 "-$SESSION_PID" 2>/dev/null; then
             kill -TERM "$SESSION_PID" 2>/dev/null || :
-            kill -TERM "-$SESSION_PID" 2>/dev/null || :
-            if ! wait_pid_exit "$SESSION_PID" 25 || ! wait_pgid_exit "$SESSION_PID" 10; then
+            if command -v setsid >/dev/null 2>&1; then
+                kill -TERM "-$SESSION_PID" 2>/dev/null || :
+            fi
+            if ! wait_pid_exit "$SESSION_PID" 25; then
                 log "Force-stopping remaining session processes..."
-                kill -KILL "-$SESSION_PID" 2>/dev/null || :
+                if command -v setsid >/dev/null 2>&1; then
+                    kill -KILL "-$SESSION_PID" 2>/dev/null || :
+                fi
                 kill -KILL "$SESSION_PID" 2>/dev/null || :
             fi
         fi
@@ -744,10 +639,8 @@ cleanup() {
     [ -n "$SESSION_WATCHER_PID" ] && terminate_pid "$SESSION_WATCHER_PID" 5
     SESSION_WATCHER_PID=""
 
-    # 2. Stop GPU bridge if we started one
     stop_gpu_bridge
 
-    # 3. Stop Termux:X11 server & Android UI cleanly
     stop_termux_x11_app
     if [ -z "$X11_PID" ] && [ -r "$X11_PID_FILE" ]; then
         X11_PID="$(read_pid_file "$X11_PID_FILE")"
@@ -759,101 +652,30 @@ cleanup() {
     [ -n "$X11_WATCHER_PID" ] && terminate_pid "$X11_WATCHER_PID" 5
     X11_WATCHER_PID=""
 
-    # 4. Stop PulseAudio if we started it
     stop_audio
 
-    # 5. Close FIFO FD and clean runtime files
     exec 3>&- 2>/dev/null || :
     rm -f "$SOCKET_FILE" "$LOCK_FILE" "$PID_FILE" "$PGID_FILE" \
           "$X11_PID_FILE" "$LOGCAT_PID_FILE" "$VIRGL_PID_FILE" "$GPU_ENV_FILE" "$X11_PROFILE_FILE" \
           "$EVENT_FIFO" "$APP_LOG_FIFO" "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
+    release_supervisor_lock
     log "Session stopped cleanly."
 }
 
 # ---------------------------------------------------------------------------
-# Inner X11 / D-Bus session (runs as leader of its own process group)
+# Inner X11 / D-Bus session (delegated to shared ~/bin/dwm-session)
 # ---------------------------------------------------------------------------
 run_session_inner() {
-    INNER_KEYRING_PID=""
-    INNER_SLSTATUS_PID=""
-    INNER_CLIP_PID=""
-    INNER_DWM_PID=""
-    INNER_CLEANED=0
-
-    inner_cleanup() {
-        [ "$INNER_CLEANED" -eq 1 ] && return 0
-        INNER_CLEANED=1
-        trap - EXIT
-        trap '' INT TERM HUP
-
-        if [ -n "$INNER_DWM_PID" ] && kill -0 "$INNER_DWM_PID" 2>/dev/null; then
-            kill -TERM "$INNER_DWM_PID" 2>/dev/null || :
-            wait_pid_exit "$INNER_DWM_PID" 20 || kill -KILL "$INNER_DWM_PID" 2>/dev/null || :
-        fi
-        if [ -n "$INNER_SLSTATUS_PID" ] && kill -0 "$INNER_SLSTATUS_PID" 2>/dev/null; then
-            terminate_pid "$INNER_SLSTATUS_PID" 10
-        fi
-        if [ -n "$INNER_CLIP_PID" ] && kill -0 "$INNER_CLIP_PID" 2>/dev/null; then
-            terminate_pid "$INNER_CLIP_PID" 10
-        fi
-        if [ -n "$INNER_KEYRING_PID" ] && kill -0 "$INNER_KEYRING_PID" 2>/dev/null; then
-            terminate_pid "$INNER_KEYRING_PID" 10
-        fi
-        rm -f "$CLIP_SOCKET" "$XDG_RUNTIME_DIR/keyring/control"
-    }
-
-    trap 'inner_cleanup; exit 0' INT TERM HUP
-    trap inner_cleanup EXIT
-
-    if [ -f "$HOME/.xprofile" ]; then
-        # shellcheck disable=SC1091
-        . "$HOME/.xprofile"
-    fi
-
     if [ -z "${DWM_EFFECTIVE_DPI:-}" ] || [ -z "${XCURSOR_SIZE:-}" ]; then
         resolve_display_scaling
     fi
-    load_xresources
-
-    if [ "${DWM_START_KEYRING:-true}" = "true" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && \
-       command -v gnome-keyring-daemon >/dev/null 2>&1; then
-        rm -f "$XDG_RUNTIME_DIR/keyring/control"
-        export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
-        gnome-keyring-daemon --replace --foreground --components=secrets >>"$LOG_FILE" 2>&1 </dev/null &
-        INNER_KEYRING_PID=$!
+    export SLSTATUS_BIN CLIPBOARD_BIN DWM_START_KEYRING
+    export DWM_START_CLIP_DAEMON="1"
+    log "Starting dwm-session (DISPLAY=$DISPLAY, GPU=${GPU_STACK_BACKEND:-unknown}, DBUS=${DBUS_SESSION_BUS_ADDRESS:-none}, PULSE=${PULSE_SERVER:-none})..."
+    if [ -x "$DWM_SESSION_BIN" ]; then
+        exec "$DWM_SESSION_BIN"
     fi
-
-    if [ -x "$CLIPBOARD_BIN" ]; then
-        log "Starting clipboard bridge ($CLIPBOARD_BIN daemon --display $DISPLAY)..."
-        "$CLIPBOARD_BIN" daemon --display "$DISPLAY" >>"$LOG_FILE" 2>&1 </dev/null &
-        INNER_CLIP_PID=$!
-    fi
-
-    if [ -x "$SLSTATUS_BIN" ]; then
-        log "Starting status bar ($SLSTATUS_BIN)..."
-        (cd "$HOME" && exec "$SLSTATUS_BIN") >>"$LOG_FILE" 2>&1 </dev/null &
-        INNER_SLSTATUS_PID=$!
-    elif command -v slstatus >/dev/null 2>&1; then
-        log "Starting slstatus from PATH..."
-        (cd "$HOME" && exec slstatus) >>"$LOG_FILE" 2>&1 </dev/null &
-        INNER_SLSTATUS_PID=$!
-    fi
-
-    if [ -x "$XDG_CONFIG_HOME/dwm/autostart.sh" ]; then
-        log "Running $XDG_CONFIG_HOME/dwm/autostart.sh..."
-        "$XDG_CONFIG_HOME/dwm/autostart.sh" >>"$LOG_FILE" 2>&1 &
-    fi
-
-    log "Starting dwm (DISPLAY=$DISPLAY, GPU=${GPU_STACK_BACKEND:-unknown}, DBUS=${DBUS_SESSION_BUS_ADDRESS:-none}, PULSE=${PULSE_SERVER:-none})..."
-    dwm >>"$LOG_FILE" 2>&1 &
-    INNER_DWM_PID=$!
-
-    _rsi_rc=0
-    wait "$INNER_DWM_PID" || _rsi_rc=$?
-    INNER_DWM_PID=""
-    log "dwm exited with status $_rsi_rc"
-    inner_cleanup
-    return "$_rsi_rc"
+    exec dwm
 }
 
 # ---------------------------------------------------------------------------
@@ -962,7 +784,7 @@ run_audit() {
 }
 
 # ---------------------------------------------------------------------------
-# Termux:X11 preferences (declarative & idempotent via ~/bin/termux-x11-prefs)
+# Termux:X11 preferences
 # ---------------------------------------------------------------------------
 resolve_x11_profile() {
     if [ -n "${DWM_X11_PROFILE:-}" ]; then
@@ -993,9 +815,7 @@ configure_x11_preferences() {
             else
                 log "X11 preferences: $_cxp_out"
             fi
-            if [ -d "$XDG_RUNTIME_DIR" ]; then
-                printf '%s\n' "$_cxp_prof" >"$X11_PROFILE_FILE" 2>/dev/null || :
-            fi
+            [ -d "$XDG_RUNTIME_DIR" ] && printf '%s\n' "$_cxp_prof" >"$X11_PROFILE_FILE" 2>/dev/null || :
             return 0
         else
             if [ "$_cxp_interactive" -eq 1 ]; then
@@ -1007,7 +827,7 @@ configure_x11_preferences() {
         fi
     fi
 
-    if ! termux-x11-preference \
+    termux-x11-preference \
         "displayResolutionMode:native" \
         "displayStretch:false" \
         "fullscreen:${DWM_FULLSCREEN}" \
@@ -1016,9 +836,8 @@ configure_x11_preferences() {
         "showAdditionalKbd:false" \
         "additionalKbdVisible:false" \
         "enableAccessibilityServiceAutomatically:false" \
-        "notificationButton1Action:exit" >/dev/null 2>&1; then
+        "notificationButton1Action:exit" >/dev/null 2>&1 || \
         log "Warning: failed to apply one or more termux-x11 preferences"
-    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1030,52 +849,22 @@ main() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            -h|--help)
-                usage
-                exit 0
-                ;;
+            -h|--help)     usage; exit 0 ;;
             -p|--profile)
                 [ $# -ge 2 ] || die "--profile requires a profile name"
                 DWM_X11_PROFILE="$2"
                 export DWM_X11_PROFILE
                 shift 2
                 ;;
-            --profiles)
-                _m_action="profiles"
-                shift
-                ;;
-            --apply-prefs)
-                _m_action="apply-prefs"
-                shift
-                ;;
-            -s|--status)
-                _m_action="status"
-                shift
-                ;;
-            -a|--audit)
-                _m_action="audit"
-                shift
-                ;;
-            -k|--stop)
-                _m_action="stop"
-                shift
-                ;;
-            -b|--bg)
-                _m_action="bg"
-                shift
-                ;;
-            --_bg)
-                _m_keep_log=1
-                _m_action="run"
-                shift
-                ;;
-            --_session)
-                _m_action="session"
-                shift
-                ;;
-            *)
-                die "unknown option: $1 (use --help)"
-                ;;
+            --profiles)    _m_action="profiles"; shift ;;
+            --apply-prefs) _m_action="apply-prefs"; shift ;;
+            -s|--status)   _m_action="status"; shift ;;
+            -a|--audit)    _m_action="audit"; shift ;;
+            -k|--stop)     _m_action="stop"; shift ;;
+            -b|--bg)       _m_action="bg"; shift ;;
+            --_bg)         _m_keep_log=1; _m_action="run"; shift ;;
+            --_session)    _m_action="session"; shift ;;
+            *)             die "unknown option: $1 (use --help)" ;;
         esac
     done
 
@@ -1108,9 +897,7 @@ main() {
             fi
             mkdir -p "$LOG_DIR"
             : >"$LOG_FILE"
-            if [ "$DWM_FULLSCREEN_EXPLICIT" -eq 1 ]; then
-                export DWM_FULLSCREEN
-            fi
+            [ "$DWM_FULLSCREEN_EXPLICIT" -eq 1 ] && export DWM_FULLSCREEN
             nohup "$SCRIPT_PATH" --_bg >>"$LOG_FILE" 2>&1 </dev/null &
             printf 'dwm session started in background (pid %s, profile: %s, log: %s)\n' \
                 "$!" "$(resolve_x11_profile)" "$LOG_FILE"
@@ -1132,12 +919,11 @@ main() {
              "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$LOG_DIR" "$SOCKET_DIR"
     chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || :
 
-    if [ "$_m_keep_log" -eq 0 ]; then
-        : >"$LOG_FILE"
-    fi
+    [ "$_m_keep_log" -eq 0 ] && : >"$LOG_FILE"
 
     log "Initializing dwm session on $DISPLAY (supervisor pid $$)..."
 
+    acquire_supervisor_lock
     stop_existing_session 0
     printf '%s\n' "$$" >"$PID_FILE"
     trap cleanup EXIT
@@ -1152,14 +938,10 @@ main() {
     configure_gpu
     start_audio
 
-    # Create POSIX event FIFO for zero-polling supervision of X11 & dwm
     rm -f "$EVENT_FIFO"
     mkfifo -m 0600 "$EVENT_FIFO"
     exec 3<>"$EVENT_FIFO"
 
-    # Launch Termux:X11 under a POSIX watcher subshell
-    # -noreset prevents X.Org from wiping xrdb/Xft.dpi when short-lived setup clients exit
-    # -dpi sets native server DPI matching the HiDPI scale at 1:1 physical panel resolution
     _m_x11_start_ts="$(date '+%m-%d %H:%M:%S.000')"
     (
         if command -v setsid >/dev/null 2>&1; then
@@ -1176,47 +958,40 @@ main() {
     ) >>"$LOG_FILE" 2>&1 </dev/null &
     X11_WATCHER_PID=$!
 
-    # Wait for X11 socket while verifying server stays alive
     _m_ready=0
     _m_i=0
     while [ "$_m_i" -lt 80 ]; do
-        if [ -S "$SOCKET_FILE" ]; then
+        if [ -S "$SOCKET_FILE" ] && [ -s "$X11_PID_FILE" ]; then
             _m_ready=1
             break
         fi
-        if ! kill -0 "$X11_WATCHER_PID" 2>/dev/null; then
-            break
-        fi
-        sleep 0.1
+        kill -0 "$X11_WATCHER_PID" 2>/dev/null || break
+        sleep_short 0.1
         _m_i=$((_m_i + 1))
     done
 
     X11_PID="$(read_pid_file "$X11_PID_FILE")"
     if [ "$_m_ready" -ne 1 ]; then
         log "ERROR: Termux:X11 failed to create $SOCKET_FILE"
-        if [ "$_m_keep_log" -eq 0 ]; then
-            cat "$LOG_FILE" >&2
-        fi
+        [ "$_m_keep_log" -eq 0 ] && cat "$LOG_FILE" >&2
         exit 1
     fi
 
-    # Watch for Termux:X11 Android app close (zero-polling via logcat on our own X11 PID).
-    # Backgrounding/switching apps emits one null surface (surfaceDestroyed) while keeping
-    # the client socket open; closing/exiting the app emits a second null surface when the
-    # client socketpair disconnects (handleLorieEvents -> X_NOTIFY_ERROR).
+    # Non-deadlocking FIFO watcher for Termux:X11 Android app close
     if [ "$DWM_EXIT_ON_APP_CLOSE" = "true" ] && [ -n "$X11_PID" ] && \
        command -v logcat >/dev/null 2>&1; then
         rm -f "$APP_LOG_FIFO" "$LOGCAT_PID_FILE"
         mkfifo -m 0600 "$APP_LOG_FIFO"
         (
-            logcat --pid="$X11_PID" -T "$_m_x11_start_ts" -v raw -s gles-renderer:D >"$APP_LOG_FIFO" 2>/dev/null </dev/null &
+            exec 4<>"$APP_LOG_FIFO"
+            logcat --pid="$X11_PID" -T "$_m_x11_start_ts" -v raw -s gles-renderer:D >&4 2>/dev/null </dev/null &
             _aw_lpid=$!
             printf '%s\n' "$_aw_lpid" >"$LOGCAT_PID_FILE"
-            trap 'kill -TERM "$_aw_lpid" 2>/dev/null || :; exit 0' TERM INT HUP
+            trap 'kill -TERM "$_aw_lpid" 2>/dev/null || :; exec 4>&- 2>/dev/null || :; exit 0' TERM INT HUP
 
             _aw_connected=0
             _aw_nulls=0
-            while IFS= read -r _aw_line; do
+            while IFS= read -r _aw_line <&4; do
                 case "$_aw_line" in
                     "rendererSetWindow 0x0 "*|"rendererSetWindow (nil) "*|"rendererSetWindow 0 0 0"*)
                         if [ "$_aw_connected" -eq 1 ]; then
@@ -1232,21 +1007,21 @@ main() {
                         _aw_nulls=0
                         ;;
                 esac
-            done <"$APP_LOG_FIFO"
+            done
 
             kill -TERM "$_aw_lpid" 2>/dev/null || :
             wait "$_aw_lpid" 2>/dev/null || :
+            exec 4>&- 2>/dev/null || :
         ) >>"$LOG_FILE" 2>&1 </dev/null &
         APP_WATCHER_PID=$!
     fi
 
-    sleep 0.2
+    sleep_short 0.2
     configure_x11_preferences
     if [ "${DWM_NO_ACTIVITY_LAUNCH:-0}" != "1" ] && command -v am >/dev/null 2>&1; then
         am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || :
     fi
 
-    # Launch dwm session in its own process group under a POSIX watcher subshell
     (
         _sw_setsid=""
         command -v setsid >/dev/null 2>&1 && _sw_setsid="setsid"
@@ -1265,18 +1040,16 @@ main() {
     ) >>"$LOG_FILE" 2>&1 </dev/null &
     SESSION_WATCHER_PID=$!
 
-    # Wait briefly for PGID_FILE so cleanup knows SESSION_PID immediately
     _m_j=0
     while [ "$_m_j" -lt 20 ]; do
         if [ -s "$PGID_FILE" ]; then
             SESSION_PID="$(read_pid_file "$PGID_FILE")"
             break
         fi
-        sleep 0.05
+        sleep_short 0.05
         _m_j=$((_m_j + 1))
     done
 
-    # Block cleanly until Termux:X11 server, Termux:X11 app, or dwm session exits
     _m_ev_src=""
     _m_ev_rc=0
     if IFS=' ' read -r _m_ev_src _m_ev_rc <&3; then

@@ -14,6 +14,9 @@
 
 set -eu
 
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
 SCRIPT_NAME="$(basename -- "$0")"
 CONFIG_DIR="${TERMUX_X11_PREFS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/termux-x11}"
 BASE_FILE="$CONFIG_DIR/base.conf"
@@ -21,20 +24,25 @@ PROFILES_DIR="$CONFIG_DIR/profiles"
 LOCAL_FILE="$CONFIG_DIR/local.conf"
 DEFAULT_FILE="$CONFIG_DIR/default-profile"
 
-if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
-    SYS_PREFIX="$PREFIX"
-elif [ -d /data/data/com.termux/files/usr ]; then
-    SYS_PREFIX="/data/data/com.termux/files/usr"
+if command -v dots_detect_prefix >/dev/null 2>&1; then
+    SYS_PREFIX="$(dots_detect_prefix)"
+    WORK_TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
 else
-    SYS_PREFIX="/usr"
-fi
+    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+        SYS_PREFIX="$PREFIX"
+    elif [ -d /data/data/com.termux/files/usr ]; then
+        SYS_PREFIX="/data/data/com.termux/files/usr"
+    else
+        SYS_PREFIX="/usr"
+    fi
 
-if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
-    WORK_TMPDIR="$TMPDIR"
-elif [ -d "$SYS_PREFIX/tmp" ]; then
-    WORK_TMPDIR="$SYS_PREFIX/tmp"
-else
-    WORK_TMPDIR="/tmp"
+    if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+        WORK_TMPDIR="$TMPDIR"
+    elif [ -d "$SYS_PREFIX/tmp" ]; then
+        WORK_TMPDIR="$SYS_PREFIX/tmp"
+    else
+        WORK_TMPDIR="/tmp"
+    fi
 fi
 
 WORK_DIR=""
@@ -43,7 +51,7 @@ cleanup_workdir() {
         rm -rf "$WORK_DIR"
     fi
 }
-trap cleanup_workdir EXIT
+trap cleanup_workdir EXIT INT TERM HUP
 
 die() {
     printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
@@ -51,10 +59,14 @@ die() {
 }
 
 run_with_timeout() {
+    if command -v dots_run_timeout >/dev/null 2>&1; then
+        dots_run_timeout "$@"
+        return $?
+    fi
     _rwt_sec="$1"
     shift
     if command -v timeout >/dev/null 2>&1; then
-        timeout -k 1 "$_rwt_sec" "$@"
+        timeout "$_rwt_sec" "$@"
     else
         "$@"
     fi
@@ -126,8 +138,14 @@ profile_file_for() {
 
 init_workdir() {
     if [ -z "$WORK_DIR" ]; then
-        WORK_DIR="$WORK_TMPDIR/${SCRIPT_NAME}.$$"
-        mkdir -p -m 0700 "$WORK_DIR"
+        if command -v dots_mktemp_dir >/dev/null 2>&1; then
+            WORK_DIR="$(dots_mktemp_dir "$SCRIPT_NAME" "$WORK_TMPDIR")"
+        elif command -v mktemp >/dev/null 2>&1; then
+            WORK_DIR="$(mktemp -d "${WORK_TMPDIR%/}/${SCRIPT_NAME}.XXXXXX")"
+        else
+            WORK_DIR="${WORK_TMPDIR%/}/${SCRIPT_NAME}.$$"
+            (umask 077 && mkdir "$WORK_DIR")
+        fi
     fi
 }
 

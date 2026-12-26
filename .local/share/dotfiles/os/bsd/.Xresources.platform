@@ -1,0 +1,3 @@
+# BSD desktop X11 defaults (1x baseline; override in ~/.Xresources.local)
+Xft.dpi: 96
+Xcursor.size: 24

@@ -1,6 +1,5 @@
-[user]
-	name = Pedro Henrique Alves
-	email = nukhes@protonmail.com
+[include]
+	path = ~/.gitconfig.local
 
 [init]
 	defaultBranch = main

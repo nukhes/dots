@@ -14,37 +14,53 @@
 
 set -u
 
-# ---------------------------------------------------------------------------
-# Paths & defaults (aligned with ~/bin/termux-dwm.sh and ~/bin/gpu-stack)
-# ---------------------------------------------------------------------------
-if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
-    SYS_PREFIX="$PREFIX"
-elif [ -d /data/data/com.termux/files/usr ]; then
-    SYS_PREFIX="/data/data/com.termux/files/usr"
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+if command -v dots_init_xdg >/dev/null 2>&1; then
+    dots_init_xdg
+    SYS_PREFIX="$(dots_detect_prefix)"
+    DOC_TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
 else
-    SYS_PREFIX="/usr"
+    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+        SYS_PREFIX="$PREFIX"
+    elif [ -d /data/data/com.termux/files/usr ]; then
+        SYS_PREFIX="/data/data/com.termux/files/usr"
+    else
+        SYS_PREFIX="/usr"
+    fi
+    if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+        DOC_TMPDIR="$TMPDIR"
+    elif [ -d "$SYS_PREFIX/tmp" ]; then
+        DOC_TMPDIR="$SYS_PREFIX/tmp"
+    else
+        DOC_TMPDIR="/tmp"
+    fi
 fi
+
+DOC_WORK_DIR=""
+cleanup_doc_workdir() {
+    if [ -n "$DOC_WORK_DIR" ] && [ -d "$DOC_WORK_DIR" ]; then
+        rm -rf "$DOC_WORK_DIR"
+    fi
+}
+trap cleanup_doc_workdir EXIT INT TERM HUP
 
 SCRIPT_NAME="$(basename -- "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-GPU_STACK_BIN="${GPU_STACK_BIN:-$SCRIPT_DIR/gpu-stack}"
-DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$SCRIPT_DIR/termux-dwm.sh}"
-X11_PREFS_BIN="${X11_PREFS_BIN:-$SCRIPT_DIR/termux-x11-prefs}"
-SUCKLESS_BIN="${SUCKLESS_BIN:-$SCRIPT_DIR/suckless}"
-DMENU_FILES_BIN="${DMENU_FILES_BIN:-$SCRIPT_DIR/dmenu-files}"
+HOME_BIN="$HOME/bin"
+GPU_STACK_BIN="${GPU_STACK_BIN:-$HOME_BIN/gpu-stack}"
+DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$HOME_BIN/termux-dwm.sh}"
+DWM_SESSION_BIN="${DWM_SESSION_BIN:-$HOME_BIN/dwm-session}"
+X11_PREFS_BIN="${X11_PREFS_BIN:-$HOME_BIN/termux-x11-prefs}"
+SUCKLESS_BIN="${SUCKLESS_BIN:-$HOME_BIN/suckless}"
+DMENU_FILES_BIN="${DMENU_FILES_BIN:-$HOME_BIN/dmenu-files}"
 SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/.local/bin/slstatus}"
-CLIPBOARD_BIN="${CLIPBOARD_BIN:-$SCRIPT_DIR/termux-clip}"
-ST_WRAPPER_BIN="${ST_WRAPPER_BIN:-$SCRIPT_DIR/st}"
-XDG_OPEN_BIN="${XDG_OPEN_BIN:-$SCRIPT_DIR/xdg-open}"
+CLIP_BIN="${CLIP_BIN:-$HOME_BIN/clip}"
+CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME_BIN/termux-clip}"
+XDG_OPEN_BIN="${XDG_OPEN_BIN:-$HOME_BIN/xdg-open}"
+DOTS_APPLY_BIN="${DOTS_APPLY_BIN:-$HOME_BIN/dots-apply}"
 
-if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
-    DOC_TMPDIR="$TMPDIR"
-elif [ -d "$SYS_PREFIX/tmp" ]; then
-    DOC_TMPDIR="$SYS_PREFIX/tmp"
-else
-    DOC_TMPDIR="/tmp"
-fi
-DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR}"
+DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR/runtime-$(id -u)}"
 DOC_XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 DOC_XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 DOC_XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
@@ -162,10 +178,14 @@ EOF
 # Generic POSIX utilities
 # ---------------------------------------------------------------------------
 run_with_timeout() {
+    if command -v dots_run_timeout >/dev/null 2>&1; then
+        dots_run_timeout "$@"
+        return $?
+    fi
     _rwt_sec="$1"
     shift
     if command -v timeout >/dev/null 2>&1; then
-        timeout -k 1 "$_rwt_sec" "$@"
+        timeout "$_rwt_sec" "$@"
     else
         "$@"
     fi
@@ -227,77 +247,12 @@ pkg_version() {
 }
 
 resolve_expected_scaling() {
-    _res_dpi=""
-    _res_scale=""
-    _res_reason=""
-
-    if [ -n "$DWM_DPI" ]; then
-        case "$DWM_DPI" in
-            *[!0-9]*|"") ;;
-            *)
-                if [ "$DWM_DPI" -ge 72 ] && [ "$DWM_DPI" -le 480 ]; then
-                    _res_dpi="$DWM_DPI"
-                    _res_scale="$(awk -v d="$_res_dpi" 'BEGIN {
-                        out = sprintf("%.2f", d / 96.0);
-                        sub(/\.?0+$/, "", out);
-                        print out;
-                    }')"
-                    _res_reason="explicit DWM_DPI=$_res_dpi"
-                fi
-                ;;
-        esac
-    fi
-
-    if [ -z "$_res_dpi" ] && [ -n "$DWM_SCALE" ] && [ "$DWM_SCALE" != "auto" ]; then
-        _res_valid="$(awk -v s="$DWM_SCALE" 'BEGIN {
-            if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s + 0 >= 0.75 && s + 0 <= 4.0) {
-                out = sprintf("%.2f", s + 0);
-                sub(/\.?0+$/, "", out);
-                print out;
-            }
-        }')"
-        if [ -n "$_res_valid" ]; then
-            _res_scale="$_res_valid"
-            _res_dpi="$(awk -v s="$_res_scale" 'BEGIN { printf "%d", int(96.0 * s + 0.5) }')"
-            _res_reason="explicit DWM_SCALE=$_res_scale"
-        fi
-    fi
-
-    if [ -z "$_res_dpi" ] && [ -n "$ANDROID_LCD" ]; then
-        case "$ANDROID_LCD" in
-            *[!0-9]*|"") ;;
-            *)
-                if [ "$ANDROID_LCD" -ge 400 ]; then
-                    _res_scale="3"; _res_dpi="288"
-                elif [ "$ANDROID_LCD" -ge 220 ]; then
-                    _res_scale="2"; _res_dpi="192"
-                elif [ "$ANDROID_LCD" -ge 170 ]; then
-                    _res_scale="1.5"; _res_dpi="144"
-                else
-                    _res_scale="1"; _res_dpi="96"
-                fi
-                _res_reason="auto from ro.sf.lcd_density=$ANDROID_LCD"
-                ;;
-        esac
-    fi
-
-    if [ -z "$_res_dpi" ] && [ -r "$HOME/.Xresources" ]; then
-        _res_xr="$(sed -n 's/^[[:space:]]*Xft\.dpi[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$HOME/.Xresources" | head -n 1)"
-        if [ -n "$_res_xr" ] && [ "$_res_xr" -ge 72 ] && [ "$_res_xr" -le 480 ]; then
-            _res_dpi="$_res_xr"
-            _res_scale="$(awk -v d="$_res_dpi" 'BEGIN {
-                out = sprintf("%.2f", d / 96.0);
-                sub(/\.?0+$/, "", out);
-                print out;
-            }')"
-            _res_reason="from ~/.Xresources"
-        fi
-    fi
-
-    if [ -n "$_res_dpi" ]; then
-        EXPECTED_SCALE="$_res_scale"
-        EXPECTED_DPI="$_res_dpi"
-        EXPECTED_SCALE_REASON="$_res_reason"
+    if command -v dots_resolve_display_scaling >/dev/null 2>&1; then
+        dots_resolve_display_scaling
+        EXPECTED_SCALE="$DISPLAY_SCALE"
+        EXPECTED_DPI="$X11_DPI"
+        EXPECTED_SCALE_REASON="$DISPLAY_SCALE_REASON"
+        return 0
     fi
 }
 
@@ -425,25 +380,28 @@ check_environment() {
 check_resources() {
     section "2. Compute Resources (CPU, Memory, Swap & Disk)"
 
-    # CPU cores
+    # CPU cores (Linux + BSD)
     _cr_cpus=""
     if command -v nproc >/dev/null 2>&1; then
         _cr_cpus="$(nproc 2>/dev/null || true)"
+    fi
+    if [ -z "$_cr_cpus" ] && command -v sysctl >/dev/null 2>&1; then
+        _cr_cpus="$(sysctl -n hw.ncpu 2>/dev/null || true)"
     fi
     if [ -z "$_cr_cpus" ] && [ -r /proc/cpuinfo ]; then
         _cr_cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
     fi
     [ -n "$_cr_cpus" ] || _cr_cpus="?"
 
-    # Uptime & load average (note: Android 16 denies /proc/loadavg & /proc/uptime, so prefer `uptime`)
+    # Uptime & load average (LC_ALL=C for portable parsing across GNU/BSD/locales)
     _cr_up_raw=""
     if command -v uptime >/dev/null 2>&1; then
-        _cr_up_raw="$(uptime 2>/dev/null || true)"
+        _cr_up_raw="$(LC_ALL=C uptime 2>/dev/null || true)"
     fi
     if [ -n "$_cr_up_raw" ]; then
         _cr_up_clean="$(printf '%s\n' "$_cr_up_raw" | sed 's/^[[:space:]]*//')"
         report_info "CPU cores: $_cr_cpus | Uptime/Load: $_cr_up_clean"
-        _cr_load1="$(printf '%s\n' "$_cr_up_raw" | sed -n 's/.*load average:[[:space:]]*\([0-9][0-9.]*\).*/\1/p')"
+        _cr_load1="$(printf '%s\n' "$_cr_up_raw" | sed -n 's/.*load averages*:[[:space:]]*\([0-9][0-9.]*\).*/\1/p')"
         if [ -n "$_cr_load1" ] && [ "$_cr_cpus" != "?" ]; then
             _cr_high="$(awk -v l="$_cr_load1" -v c="$_cr_cpus" 'BEGIN {
                 if (l + 0 > c * 2.5) print 2;
@@ -511,7 +469,9 @@ check_resources() {
 
     # Disk space checks (deduplicated by filesystem+size, labeled by checked path)
     _cr_seen_fs="|"
-    for _cr_spec in "HOME:$HOME" "PREFIX:$SYS_PREFIX" "TMPDIR:$DOC_TMPDIR" "STORAGE:/storage/emulated"; do
+    _cr_specs="HOME:$HOME PREFIX:$SYS_PREFIX TMPDIR:$DOC_TMPDIR"
+    [ "$HOST_PLATFORM" = "termux-android" ] && _cr_specs="$_cr_specs STORAGE:/storage/emulated"
+    for _cr_spec in $_cr_specs; do
         _cr_lbl="${_cr_spec%%:*}"
         _cr_path="${_cr_spec#*:}"
         [ -d "$_cr_path" ] || continue
@@ -592,11 +552,13 @@ check_binaries_and_packages() {
 
     # Managed scripts in ~/bin
     check_script_file "$DWM_SCRIPT_BIN" "termux-dwm.sh" 1
+    check_script_file "$DWM_SESSION_BIN" "dwm-session" 1
+    check_script_file "$DOTS_APPLY_BIN" "dots-apply" 1
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
     check_script_file "$X11_PREFS_BIN" "termux-x11-prefs" 1
     check_script_file "$SUCKLESS_BIN" "suckless" 1
     check_script_file "$DMENU_FILES_BIN" "dmenu-files" 1
-    check_script_file "$ST_WRAPPER_BIN" "st wrapper" 1
+    check_script_file "$CLIP_BIN" "clip" 1
     check_script_file "$XDG_OPEN_BIN" "xdg-open wrapper" 1
 
     # Verify local suckless tools (dwm, dmenu, st, slstatus) built from ~/src/suckless into ~/.local/bin
@@ -613,15 +575,15 @@ check_binaries_and_packages() {
             "Run: ~/bin/suckless install"
     fi
 
-    # Verify st wrapper actually wins in PATH
+    # Verify st resolves to locally built HiDPI-native binary in ~/.local/bin/st
     _cbp_st="$(command -v st 2>/dev/null || true)"
     if [ -z "$_cbp_st" ]; then
-        report_warn "'st' not found in PATH" "Install st or add ~/bin to PATH"
-    elif [ "$_cbp_st" = "$ST_WRAPPER_BIN" ]; then
-        report_pass "'st' resolves to HiDPI wrapper: $_cbp_st"
+        report_warn "'st' not found in PATH" "Run: ~/bin/suckless install st"
+    elif [ "$_cbp_st" = "$HOME/.local/bin/st" ]; then
+        report_pass "'st' resolves to local point-size HiDPI build: $_cbp_st"
     else
-        report_warn "'st' resolves to $_cbp_st instead of $ST_WRAPPER_BIN" \
-            "Stock st hardcodes pixelsize=12 and ignores Xft.dpi; put \$HOME/bin before \$PREFIX/bin in PATH"
+        report_warn "'st' resolves to $_cbp_st instead of $HOME/.local/bin/st" \
+            "Run '~/bin/suckless install st' and ensure \$HOME/.local/bin precedes \$PREFIX/bin in PATH"
     fi
 
     # Status bar binary
@@ -658,7 +620,9 @@ check_binaries_and_packages() {
 
     # Recommended session & diagnostic tools
     _cbp_missing_opt=""
-    for _cbp_opt in termux-x11-preference xrdb xdpyinfo dmenu setsid timeout vulkaninfo glxinfo eglinfo pulseaudio pactl; do
+    _cbp_opt_list="xrdb xdpyinfo dmenu vulkaninfo glxinfo eglinfo"
+    [ "$HOST_PLATFORM" = "termux-android" ] && _cbp_opt_list="termux-x11-preference setsid timeout pulseaudio pactl $_cbp_opt_list"
+    for _cbp_opt in $_cbp_opt_list; do
         if ! command -v "$_cbp_opt" >/dev/null 2>&1; then
             _cbp_missing_opt="${_cbp_missing_opt:+$_cbp_missing_opt }$_cbp_opt"
         fi
@@ -679,8 +643,8 @@ check_binaries_and_packages() {
         report_info "Chromium not installed in PATH"
     fi
 
-    # Termux dpkg checks & known package conflict detection
-    if command -v dpkg-query >/dev/null 2>&1; then
+    # Termux dpkg checks & known package conflict detection (Termux ONLY)
+    if [ "$HOST_PLATFORM" = "termux-android" ] && command -v dpkg-query >/dev/null 2>&1; then
         # Conflict documented in GRAPHICS_STACK.md §2.4
         if is_pkg_installed vulkan-loader-android; then
             report_fail "Conflicting package installed: vulkan-loader-android" \
@@ -1213,7 +1177,7 @@ check_session_and_audio() {
             _csa_log_issues="${_csa_log_issues:+$_csa_log_issues; }Termux:X11 startup failure"
         grep -qE '0x8d56|VTEST_CLIENT_ERROR' "$_csa_log" 2>/dev/null && \
             _csa_log_issues="${_csa_log_issues:+$_csa_log_issues; }VirGL framebuffer/dispatch error (0x8d56)"
-        grep -q 'PulseAudio failed\|PulseAudio started but is not responding' "$_csa_log" 2>/dev/null && \
+        grep -qE 'PulseAudio failed|PulseAudio started but is not responding' "$_csa_log" 2>/dev/null && \
             _csa_log_issues="${_csa_log_issues:+$_csa_log_issues; }PulseAudio startup/deadlock warning"
         grep -q 'failed to apply one or more termux-x11 preferences' "$_csa_log" 2>/dev/null && \
             _csa_log_issues="${_csa_log_issues:+$_csa_log_issues; }termux-x11-preference warning"
@@ -1379,55 +1343,51 @@ check_configs_and_display() {
             "Restore ~/.config/termux-x11/base.conf and profiles/*.conf"
     fi
 
-    # ~/.Xresources
+    # ~/.Xresources (+ platform overlay)
     _ccd_xr="$HOME/.Xresources"
     if [ -r "$_ccd_xr" ]; then
-        _ccd_xr_dpi="$(sed -n 's/^[[:space:]]*Xft\.dpi[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$_ccd_xr" | head -n 1)"
-        _ccd_xr_rgba="$(sed -n 's/^[[:space:]]*Xft\.rgba[[:space:]]*:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$_ccd_xr" | head -n 1)"
-        _ccd_xr_cur="$(sed -n 's/^[[:space:]]*Xcursor\.size[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$_ccd_xr" | head -n 1)"
-
-        if [ -z "$_ccd_xr_dpi" ]; then
-            report_warn "~/.Xresources is missing Xft.dpi" "Add 'Xft.dpi: $EXPECTED_DPI' to ~/.Xresources"
-        elif [ "$_ccd_xr_dpi" != "$EXPECTED_DPI" ]; then
-            report_warn "~/.Xresources Xft.dpi=$_ccd_xr_dpi differs from resolved session DPI ($EXPECTED_DPI)" \
-                "termux-dwm.sh overrides Xft.dpi at startup, but syncing ~/.Xresources keeps standalone X11 tools consistent"
+        _ccd_xr_rgba="$(sed -n 's/^[[:space:]]*Xft\.rgba[[:space:]]*:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$HOME/.Xresources.platform" "$_ccd_xr" 2>/dev/null | head -n 1)"
+        if [ -n "$_ccd_xr_rgba" ] && [ "$_ccd_xr_rgba" != "none" ] && [ "$HOST_PLATFORM" = "termux-android" ]; then
+            report_warn "Xresources sets Xft.rgba=$_ccd_xr_rgba (may cause color fringing on rotatable tablet screens)" \
+                "Set 'Xft.rgba: none' in ~/.Xresources.platform"
         else
-            report_pass "~/.Xresources OK: Xft.dpi=$_ccd_xr_dpi, Xft.rgba=${_ccd_xr_rgba:-unset}, Xcursor.size=${_ccd_xr_cur:-unset}"
-        fi
-
-        if [ -n "$_ccd_xr_rgba" ] && [ "$_ccd_xr_rgba" != "none" ]; then
-            report_warn "~/.Xresources sets Xft.rgba=$_ccd_xr_rgba (may cause color fringing on rotatable tablet screens)" \
-                "Set 'Xft.rgba: none' in ~/.Xresources"
+            report_pass "~/.Xresources OK (dynamic DPI=$EXPECTED_DPI, Xft.rgba=${_ccd_xr_rgba:-default})"
         fi
     else
-        report_warn "Missing ~/.Xresources" "Create ~/.Xresources with Xft.dpi, Xft.antialias, Xft.rgba: none, and Xcursor.size"
+        report_warn "Missing ~/.Xresources" "Restore ~/.Xresources from dotfiles"
     fi
 
     # Fontconfig
     _ccd_fc="$DOC_XDG_CONFIG_HOME/fontconfig/fonts.conf"
     if [ -r "$_ccd_fc" ]; then
-        if grep -q '<const>none</const>' "$_ccd_fc" 2>/dev/null && grep -q 'hintslight' "$_ccd_fc" 2>/dev/null; then
-            report_pass "Fontconfig HiDPI rules present: $_ccd_fc (rgba=none, hintslight)"
+        if grep -q 'hintslight' "$_ccd_fc" 2>/dev/null; then
+            if [ "$HOST_PLATFORM" = "termux-android" ]; then
+                if grep -q '<const>none</const>' "$_ccd_fc" "$DOC_XDG_CONFIG_HOME/fontconfig/conf.d/90-tablet-no-subpixel.conf" 2>/dev/null; then
+                    report_pass "Fontconfig HiDPI + tablet rules present: $_ccd_fc (rgba=none, hintslight)"
+                else
+                    report_warn "Tablet fontconfig rule missing rgba=none" "Run: ~/bin/dots-apply --force"
+                fi
+            else
+                report_pass "Fontconfig rules present: $_ccd_fc (hintslight)"
+            fi
         else
-            report_warn "Fontconfig exists ($_ccd_fc) but may lack rgba=none or hintslight" \
-                "Verify anti-aliasing and subpixel rules in $_ccd_fc"
+            report_warn "Fontconfig exists ($_ccd_fc) but may lack hintslight"
         fi
     else
-        report_warn "Missing Fontconfig user config: $_ccd_fc" \
-            "Recommended for crisp HiDPI font rendering without RGB subpixel fringing"
+        report_warn "Missing Fontconfig user config: $_ccd_fc"
     fi
 
     # GTK-3.0 settings
     _ccd_gtk="$DOC_XDG_CONFIG_HOME/gtk-3.0/settings.ini"
     if [ -r "$_ccd_gtk" ]; then
-        if grep -q 'gtk-xft-rgba=none' "$_ccd_gtk" 2>/dev/null && grep -q 'gtk-xft-antialias=1' "$_ccd_gtk" 2>/dev/null; then
-            report_pass "GTK3 font/cursor config present: $_ccd_gtk"
+        if grep -q 'gtk-xft-antialias=1' "$_ccd_gtk" 2>/dev/null; then
+            report_pass "GTK3 font/theme config present: $_ccd_gtk"
         else
-            report_warn "GTK3 config ($_ccd_gtk) missing recommended gtk-xft-rgba=none / gtk-xft-antialias=1"
+            report_warn "GTK3 config ($_ccd_gtk) missing recommended gtk-xft-antialias=1"
         fi
     else
         report_warn "Missing GTK3 config: $_ccd_gtk" \
-            "Create $_ccd_gtk for consistent Zathura/Thunar/GTK3 HiDPI rendering"
+            "Create $_ccd_gtk for consistent Zathura/Thunar/GTK3 rendering"
     fi
 
     # Termux properties (allow-external-apps)
@@ -1446,16 +1406,16 @@ check_configs_and_display() {
     fi
 
     # Shell startup files (~/.profile & ~/.bashrc)
-    if [ -r "$HOME/.profile" ] && grep -q 'HOME/bin' "$HOME/.profile" 2>/dev/null; then
-        report_pass "~/.profile adds \$HOME/bin to PATH"
+    if [ -r "$HOME/.profile" ] && grep -qE 'HOME/bin|dots_init_env' "$HOME/.profile" 2>/dev/null; then
+        report_pass "~/.profile initializes PATH via shared env.sh"
     else
-        report_warn "~/.profile does not add \$HOME/bin to PATH"
+        report_warn "~/.profile does not initialize PATH"
     fi
 
-    if [ -r "$HOME/.bashrc" ] && grep -q 'XDG_RUNTIME_DIR' "$HOME/.bashrc" 2>/dev/null; then
-        report_pass "~/.bashrc exports XDG_RUNTIME_DIR"
+    if [ -r "$HOME/.bashrc" ] && grep -qE 'XDG_RUNTIME_DIR|dots_init_env' "$HOME/.bashrc" 2>/dev/null; then
+        report_pass "~/.bashrc initializes XDG_RUNTIME_DIR via shared env.sh"
     else
-        report_warn "~/.bashrc does not set XDG_RUNTIME_DIR"
+        report_warn "~/.bashrc does not initialize XDG_RUNTIME_DIR"
     fi
 
     # Optional .xinitrc check (for traditional Linux / proot portability)
@@ -1557,8 +1517,14 @@ check_real_use_cases() {
         report_warn "xdg-open resolves to ${_cru_xo:-missing} (expected $XDG_OPEN_BIN)"
     fi
 
-    # 7.2 Create isolated sandbox with real synthetic files for MIME + archive roundtrip tests
-    _cru_tmp="$DOC_TMPDIR/termux-doctor-uc.$$"
+    # 7.2 Create isolated 0700 sandbox via mktemp (cleaned on EXIT/INT/TERM)
+    if command -v dots_mktemp_dir >/dev/null 2>&1; then
+        DOC_WORK_DIR="$(dots_mktemp_dir "termux-doctor" "$DOC_TMPDIR")"
+    else
+        DOC_WORK_DIR="$(mktemp -d "${DOC_TMPDIR%/}/termux-doctor.XXXXXX")"
+    fi
+    chmod 700 "$DOC_WORK_DIR" 2>/dev/null || :
+    _cru_tmp="$DOC_WORK_DIR/uc"
     mkdir -p "$_cru_tmp/dir" "$_cru_tmp/extract_zip" "$_cru_tmp/extract_tar" "$_cru_tmp/extract_7z"
 
     # Real magic-header files
@@ -1708,32 +1674,34 @@ check_real_use_cases() {
         report_pass "Global dark theme aligned across GTK2, GTK3, GTK4, Zathura, Neovim & Chromium"
     fi
 
-    # 7.6 Clipboard Bridge Real Use Case (non-destructive roundtrip + nvim/tmux wiring)
-    if [ -x "$CLIPBOARD_BIN" ]; then
-        _cru_saved_file="$DOC_TMPDIR/termux-doctor-clip.$$"
-        "$CLIPBOARD_BIN" paste >"$_cru_saved_file" 2>/dev/null || :
+    # 7.6 Clipboard Bridge Real Use Case (non-destructive roundtrip inside 0700 sandbox)
+    _cru_cb_bin="$CLIP_BIN"
+    [ -x "$_cru_cb_bin" ] || _cru_cb_bin="$CLIPBOARD_BIN"
+    if [ -x "$_cru_cb_bin" ]; then
+        _cru_saved_file="$DOC_WORK_DIR/saved-clip"
+        (umask 077 && "$_cru_cb_bin" paste >"$_cru_saved_file" 2>/dev/null || :)
         _cru_probe="termux-doctor-probe-$$"
-        if "$CLIPBOARD_BIN" copy --no-osc52 "$_cru_probe" >/dev/null 2>&1; then
-            _cru_got="$("$CLIPBOARD_BIN" paste 2>/dev/null || true)"
+        if "$_cru_cb_bin" copy --no-osc52 "$_cru_probe" >/dev/null 2>&1; then
+            _cru_got="$("$_cru_cb_bin" paste 2>/dev/null || true)"
             if [ "$_cru_got" = "$_cru_probe" ]; then
-                report_pass "Use case [Clipboard Bridge]: copy/paste roundtrip OK (non-blocking)"
+                report_pass "Use case [Clipboard Bridge]: copy/paste roundtrip OK via $(basename -- "$_cru_cb_bin")"
             else
-                report_fail "Use case [Clipboard Bridge]: roundtrip mismatch" "Run 'termux-clip status' to inspect"
+                report_fail "Use case [Clipboard Bridge]: roundtrip mismatch" "Run 'clip status' to inspect"
             fi
         else
             report_fail "Use case [Clipboard Bridge]: copy command failed"
         fi
         # Restore user's previous clipboard contents byte-for-byte
         if [ -s "$_cru_saved_file" ]; then
-            "$CLIPBOARD_BIN" copy --no-osc52 <"$_cru_saved_file" >/dev/null 2>&1 || :
+            "$_cru_cb_bin" copy --no-osc52 <"$_cru_saved_file" >/dev/null 2>&1 || :
         else
-            "$CLIPBOARD_BIN" clear >/dev/null 2>&1 || :
+            "$_cru_cb_bin" clear >/dev/null 2>&1 || :
         fi
         rm -f "$_cru_saved_file"
 
         _cru_cb_wire=""
-        grep -q 'termux-clip' "$DOC_XDG_CONFIG_HOME/nvim/init.lua" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }nvim"
-        grep -q 'termux-clip' "$HOME/.tmux.conf" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }tmux"
+        grep -qE 'clip|termux-clip' "$DOC_XDG_CONFIG_HOME/nvim/init.lua" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }nvim"
+        grep -qE 'clip|termux-clip' "$HOME/.tmux.conf" 2>/dev/null || _cru_cb_wire="${_cru_cb_wire:+$_cru_cb_wire, }tmux"
         if [ -n "$_cru_cb_wire" ]; then
             report_warn "Clipboard bridge not wired into: $_cru_cb_wire"
         else

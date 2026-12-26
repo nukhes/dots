@@ -2,7 +2,7 @@
 Version=1.0
 Type=Application
 Name=st Terminal
-Comment=Simple Terminal (HiDPI wrapper)
+Comment=Simple Terminal (native HiDPI)
 Exec=st
 Icon=utilities-terminal
 Terminal=false

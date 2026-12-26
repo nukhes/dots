@@ -11,9 +11,16 @@ load_avg(const char *unused)
 	double avgs[3];
 
 #if defined(__ANDROID__)
-	if (pscanf("/proc/loadavg", "%lf %lf %lf",
-	           &avgs[0], &avgs[1], &avgs[2]) != 3)
+	FILE *fp;
+
+	(void)unused;
+	if (!(fp = fopen("/proc/loadavg", "r")))
 		return NULL;
+	if (fscanf(fp, "%lf %lf %lf", &avgs[0], &avgs[1], &avgs[2]) != 3) {
+		fclose(fp);
+		return NULL;
+	}
+	fclose(fp);
 #else
 	if (getloadavg(avgs, 3) < 0) {
 		warn("getloadavg: Failed to obtain load average");

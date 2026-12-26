@@ -1,0 +1,125 @@
+#!/bin/sh
+# dots-apply: Idempotent POSIX platform overlay deployer for dotfiles.
+#
+# Links OS-specific files from ~/.local/share/dotfiles/os/<platform>/ into $HOME
+# without polluting other Unix platforms with Termux/Android-only configs or scripts.
+
+set -eu
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
+SCRIPT_NAME="$(basename -- "$0")"
+OVERLAY_ROOT="${DOTS_OVERLAY_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/dotfiles/os}"
+TARGET_HOME="${DOTS_TARGET_HOME:-$HOME}"
+OPT_DRY_RUN=0
+OPT_FORCE=0
+OPT_QUIET=0
+OPT_OS=""
+
+log() { [ "$OPT_QUIET" -eq 0 ] && printf 'dots-apply: %s\n' "$1" || :; }
+warn() { printf '%s: warning: %s\n' "$SCRIPT_NAME" "$1" >&2; }
+die() { printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+Usage: $SCRIPT_NAME [OPTIONS] [OS]
+
+Deploy OS-specific dotfile overlays from $OVERLAY_ROOT/<os>/ into \$HOME.
+
+Options:
+  --os NAME      Override detected OS (termux | linux | bsd | darwin)
+  --dry-run      Show link operations without modifying \$HOME
+  --force        Replace existing regular files/symlinks with overlay symlinks
+  -q, --quiet    Suppress informational output
+  -h, --help     Show this help message
+EOF
+}
+
+resolve_overlay_os() {
+	if [ -n "$OPT_OS" ]; then
+		printf '%s\n' "$OPT_OS"
+		return 0
+	fi
+	if command -v dots_os_family >/dev/null 2>&1; then
+		dots_os_family
+	elif [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux/files/usr ]; then
+		printf 'termux\n'
+	else
+		case "$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')" in
+			*bsd*|dragonfly) printf 'bsd\n' ;;
+			darwin)          printf 'darwin\n' ;;
+			*)               printf 'linux\n' ;;
+		esac
+	fi
+}
+
+link_file() {
+	_lf_src="$1"
+	_lf_dst="$2"
+	_lf_dir="$(dirname -- "$_lf_dst")"
+
+	if [ -L "$_lf_dst" ]; then
+		_lf_cur="$(readlink "$_lf_dst" 2>/dev/null || true)"
+		if [ "$_lf_cur" = "$_lf_src" ]; then
+			return 0
+		fi
+		if [ "$OPT_DRY_RUN" -eq 1 ]; then
+			log "[dry-run] relink $_lf_dst -> $_lf_src"
+			return 0
+		fi
+		rm -f "$_lf_dst"
+	elif [ -e "$_lf_dst" ]; then
+		if [ "$OPT_FORCE" -eq 1 ]; then
+			if [ "$OPT_DRY_RUN" -eq 1 ]; then
+				log "[dry-run] replace $_lf_dst -> $_lf_src"
+				return 0
+			fi
+			rm -rf "$_lf_dst"
+		else
+			warn "skipping existing non-symlink $_lf_dst (use --force to replace)"
+			return 0
+		fi
+	fi
+
+	if [ "$OPT_DRY_RUN" -eq 1 ]; then
+		log "[dry-run] link $_lf_dst -> $_lf_src"
+		return 0
+	fi
+
+	mkdir -p "$_lf_dir"
+	ln -s "$_lf_src" "$_lf_dst"
+	log "linked $_lf_dst -> $_lf_src"
+}
+
+main() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--os)      [ $# -ge 2 ] || die "--os requires a value"; OPT_OS="$2"; shift 2 ;;
+			--dry-run) OPT_DRY_RUN=1; shift ;;
+			--force)   OPT_FORCE=1; shift ;;
+			-q|--quiet) OPT_QUIET=1; shift ;;
+			-h|--help) usage; exit 0 ;;
+			-*)        die "unknown option: $1" ;;
+			*)         OPT_OS="$1"; shift ;;
+		esac
+	done
+
+	_os="$(resolve_overlay_os)"
+	_src_dir="$OVERLAY_ROOT/$_os"
+
+	if [ ! -d "$_src_dir" ]; then
+		log "no overlay directory for '$_os' ($_src_dir); nothing to deploy"
+		exit 0
+	fi
+
+	log "deploying platform overlay: $_os ($_src_dir)"
+	find "$_src_dir" \( -type f -o -type l \) -print | sort | while IFS= read -r _src; do
+		_rel="${_src#$_src_dir/}"
+		[ -n "$_rel" ] || continue
+		_dst="$TARGET_HOME/$_rel"
+		link_file "$_src" "$_dst"
+	done
+}
+
+main "$@"

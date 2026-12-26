@@ -1,0 +1,205 @@
+#!/bin/sh
+# dwm-session: Unified POSIX X11 desktop session runner for dwm.
+#
+# Shared by both ~/.xinitrc (Linux, Alpine, NixOS, BSD) and termux-dwm.sh
+# (Termux:X11). Manages resources, keyring, optional audio/clipboard daemons,
+# status bar, and deterministic teardown on exit (zero orphaned daemons).
+
+set -u
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+if command -v dots_init_env >/dev/null 2>&1; then
+	dots_init_env
+fi
+
+HOST_OS="linux"
+command -v dots_detect_os >/dev/null 2>&1 && HOST_OS="$(dots_detect_os)"
+
+export XDG_SESSION_TYPE="x11"
+export XDG_CURRENT_DESKTOP="dwm"
+export DESKTOP_SESSION="dwm"
+export TERMINAL="${TERMINAL:-st}"
+export EDITOR="${EDITOR:-nvim}"
+export VISUAL="${VISUAL:-nvim}"
+export _JAVA_AWT_WM_NONREPARENTING="1"
+export GTK_THEME="${GTK_THEME:-Adwaita-dark}"
+export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
+
+# Tracked background child PIDs started by this session
+CHILD_PIDS=""
+CLEANED=0
+
+track_pid() {
+	[ -n "${1:-}" ] && CHILD_PIDS="${CHILD_PIDS:+$CHILD_PIDS }$1"
+}
+
+sleep_short() {
+	if command -v dots_sleep >/dev/null 2>&1; then
+		dots_sleep "$1"
+	else
+		sleep 1
+	fi
+}
+
+terminate_pid() {
+	_tp_pid="$1"
+	[ -n "$_tp_pid" ] || return 0
+	kill -0 "$_tp_pid" 2>/dev/null || return 0
+	kill -TERM "$_tp_pid" 2>/dev/null || :
+	_tp_i=0
+	while [ "$_tp_i" -lt 15 ]; do
+		kill -0 "$_tp_pid" 2>/dev/null || return 0
+		sleep_short 0.1
+		_tp_i=$((_tp_i + 1))
+	done
+	kill -KILL "$_tp_pid" 2>/dev/null || :
+}
+
+cleanup() {
+	[ "$CLEANED" -eq 1 ] && return 0
+	CLEANED=1
+	trap - EXIT
+	trap '' INT TERM HUP
+
+	for _cp in $CHILD_PIDS; do
+		terminate_pid "$_cp"
+	done
+
+	_disp_num="${DISPLAY#*:}"
+	_disp_num="${_disp_num%%.*}"
+	if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+		rm -f "$XDG_RUNTIME_DIR/keyring/control" 2>/dev/null || :
+		if [ "${DWM_START_CLIP_DAEMON:-0}" = "1" ] && [ -n "$_disp_num" ]; then
+			rm -f "$XDG_RUNTIME_DIR/termux-clip-${_disp_num}.sock" 2>/dev/null || :
+		fi
+	fi
+}
+
+trap 'cleanup; exit 0' INT TERM HUP
+trap cleanup EXIT
+
+merge_xresources_file() {
+	_mxf="$1"
+	[ -r "$_mxf" ] || return 0
+	if command -v cpp >/dev/null 2>&1 && grep -q '^[[:space:]]*#' "$_mxf" 2>/dev/null; then
+		xrdb -merge "$_mxf" 2>/dev/null || :
+	else
+		xrdb -nocpp -merge "$_mxf" 2>/dev/null || :
+	fi
+}
+
+load_xresources() {
+	command -v xrdb >/dev/null 2>&1 || return 0
+	merge_xresources_file "$HOME/.Xresources"
+	merge_xresources_file "$HOME/.Xresources.platform"
+	merge_xresources_file "$HOME/.Xresources.local"
+	if [ -n "${DWM_EFFECTIVE_DPI:-}" ] && [ -n "${XCURSOR_SIZE:-}" ]; then
+		printf 'Xft.dpi: %s\nXcursor.size: %s\n' "$DWM_EFFECTIVE_DPI" "$XCURSOR_SIZE" | \
+			xrdb -nocpp -merge 2>/dev/null || :
+	fi
+}
+
+start_desktop_audio_if_needed() {
+	# Termux manages PulseAudio in termux-dwm.sh; systemd/NixOS manages PipeWire via user units.
+	[ "$HOST_OS" = "termux" ] && return 0
+	command -v pipewire >/dev/null 2>&1 || return 0
+	[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && return 0
+	if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x pipewire >/dev/null 2>&1; then
+		return 0
+	fi
+
+	pipewire >/dev/null 2>&1 </dev/null &
+	track_pid "$!"
+
+	_pw_i=0
+	while [ "$_pw_i" -lt 30 ]; do
+		[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+		sleep_short 0.1
+		_pw_i=$((_pw_i + 1))
+	done
+
+	if command -v pipewire-pulse >/dev/null 2>&1; then
+		pipewire-pulse >/dev/null 2>&1 </dev/null &
+		track_pid "$!"
+	fi
+	if command -v wireplumber >/dev/null 2>&1; then
+		wireplumber >/dev/null 2>&1 </dev/null &
+		track_pid "$!"
+	fi
+}
+
+# User X11 profile hook
+if [ -r "$HOME/.xprofile" ]; then
+	# shellcheck disable=SC1091
+	. "$HOME/.xprofile"
+fi
+
+load_xresources
+
+# Keyboard layout (synchronous so clients see final keymap; non-Termux desktop)
+if [ "$HOST_OS" != "termux" ] && command -v setxkbmap >/dev/null 2>&1; then
+	setxkbmap "${XKB_LAYOUT:-us}" 2>/dev/null || :
+fi
+
+# Desktop audio (only on non-Termux systems without an already-running PipeWire)
+start_desktop_audio_if_needed
+
+# Removable media automounter (desktop Linux/BSD)
+if [ "$HOST_OS" != "termux" ] && command -v udiskie >/dev/null 2>&1; then
+	if ! (command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1); then
+		udiskie --no-tray >/dev/null 2>&1 </dev/null &
+		track_pid "$!"
+	fi
+fi
+
+# Secret service keyring (when D-Bus session bus is active)
+if [ "${DWM_START_KEYRING:-true}" = "true" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && \
+   command -v gnome-keyring-daemon >/dev/null 2>&1; then
+	rm -f "$XDG_RUNTIME_DIR/keyring/control"
+	export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
+	gnome-keyring-daemon --replace --foreground --components=secrets >/dev/null 2>&1 </dev/null &
+	track_pid "$!"
+fi
+
+# Event-driven X11 clipboard bridge (enabled by default on Termux, opt-in on Linux/BSD)
+if [ "$HOST_OS" = "termux" ]; then
+	DWM_START_CLIP_DAEMON="${DWM_START_CLIP_DAEMON:-1}"
+else
+	DWM_START_CLIP_DAEMON="${DWM_START_CLIP_DAEMON:-0}"
+fi
+_clip_bin="${CLIPBOARD_BIN:-$(command -v termux-clip 2>/dev/null || printf '%s\n' "$HOME/bin/termux-clip")}"
+if [ "$DWM_START_CLIP_DAEMON" = "1" ] && [ -x "$_clip_bin" ] && command -v python3 >/dev/null 2>&1; then
+	"$_clip_bin" daemon --display "${DISPLAY:-:0}" >/dev/null 2>&1 </dev/null &
+	track_pid "$!"
+fi
+
+# Status bar (slstatus or fallback xsetroot loop)
+_sl_bin="${SLSTATUS_BIN:-$(command -v slstatus 2>/dev/null || printf '%s\n' "$HOME/.local/bin/slstatus")}"
+if [ -x "$_sl_bin" ]; then
+	(cd "$HOME" && exec "$_sl_bin") >/dev/null 2>&1 </dev/null &
+	track_pid "$!"
+elif command -v xsetroot >/dev/null 2>&1; then
+	(
+		while :; do
+			xsetroot -name "$(date '+%Y-%m-%d %H:%M')" 2>/dev/null || exit 0
+			sleep 30
+		done
+	) >/dev/null 2>&1 </dev/null &
+	track_pid "$!"
+fi
+
+# Optional user autostart hook
+if [ -x "${XDG_CONFIG_HOME:-$HOME/.config}/dwm/autostart.sh" ]; then
+	"${XDG_CONFIG_HOME:-$HOME/.config}/dwm/autostart.sh" &
+fi
+
+# Run dwm as foreground child (not exec) so EXIT trap cleans all daemons reliably
+dwm &
+DWM_PID=$!
+track_pid "$DWM_PID"
+
+_rc=0
+wait "$DWM_PID" || _rc=$?
+cleanup
+exit "$_rc"

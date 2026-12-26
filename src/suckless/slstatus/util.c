@@ -115,7 +115,7 @@ fmt_human(uintmax_t num, int base)
 	}
 
 	scaled = num;
-	for (i = 0; i < prefixlen && scaled >= base; i++)
+	for (i = 0; i + 1 < prefixlen && scaled >= base; i++)
 		scaled /= base;
 
 	return bprintf("%.1f %s", scaled, prefix[i]);

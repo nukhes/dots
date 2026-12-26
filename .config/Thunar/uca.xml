@@ -5,7 +5,7 @@
 	<name>Open Terminal Here</name>
 	<submenu></submenu>
 	<unique-id>1798218853953821-1</unique-id>
-	<command>st -e sh -c 'cd "$1" &amp;&amp; exec "${SHELL:-bash}"' sh %f</command>
+	<command>st -e sh -c 'cd "$1" &amp;&amp; exec "${SHELL:-/bin/sh}"' sh %f</command>
 	<description>Open st terminal in the selected directory</description>
 	<range></range>
 	<patterns>*</patterns>
@@ -28,7 +28,7 @@
 	<name>Copy Path</name>
 	<submenu></submenu>
 	<unique-id>1798218853953821-3</unique-id>
-	<command>sh -c 'printf "%s" "$1" | termux-clip copy' sh %f</command>
+	<command>sh -c 'printf "%s" "$1" | clip copy' sh %f</command>
 	<description>Copy full file or directory path to the system clipboard</description>
 	<range>1</range>
 	<patterns>*</patterns>

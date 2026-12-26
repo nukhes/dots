@@ -1,31 +1,34 @@
 pkg update -y && pkg install -y x11-repo glibc-repo && pkg update -y
 pkg upgrade -y
 pkg install <PACKAGES> -y
-# Suckless build dependencies (dwm, dmenu, st built from ~/src/suckless via ~/bin/suckless)
+# Suckless build dependencies (dwm, dmenu, st, slstatus built via ~/bin/suckless)
 clang
 make
 pkg-config
 libx11
 libxft
 libxinerama
+libxfixes
 fontconfig
 freetype
-chromium
+ncurses-utils
+# Core X11, D-Bus, audio, keyring & GPU stack
+termux-x11-nightly
+xorg-xrdb
+xorg-xdpyinfo
+dbus
+pulseaudio
+gnome-keyring
 mesa
 vulkan-loader-generic
 pipetto-crypto-vulkan-icd-wrapper
-mesa-vulkan-icd-freedreno
 virglrenderer-android
 vulkan-tools
 mesa-demos
-xorg-xdpyinfo
-texlive-installer
-termux-x11-nightly
-zathura
-zathura-pdf-mupdf
+# Optional Adreno hardware Vulkan ICD (uncomment on Qualcomm Adreno devices):
+# mesa-vulkan-icd-freedreno
+# Core CLI & developer tools
 python
-pipewire
-proot
 ca-certificates
 mosh
 neovim
@@ -37,12 +40,16 @@ fd
 fzf
 openssh
 curl
-glibc-runner
-yazi
 file
 zsh
 eza
-# File manager (Thunar), archives, thumbnails, MIME handlers & viewers
+yazi
+proot
+glibc-runner
+# Desktop applications, MIME handlers, file manager & archives
+chromium
+zathura
+zathura-pdf-mupdf
 thunar
 thunar-archive-plugin
 file-roller
@@ -58,7 +65,9 @@ unrar
 libarchive
 ristretto
 mpv
-# Global dark theme & HiDPI vector icons
+# Global dark theme & vector icons
 gnome-themes-extra
 papirus-icon-theme
 adwaita-icon-theme
+# Optional heavy TeX stack (install separately if needed):
+# texlive-installer

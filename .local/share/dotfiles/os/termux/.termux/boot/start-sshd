@@ -1,0 +1,8 @@
+#!/bin/sh
+# Termux:Boot autostart for sshd (Termux/Android overlay)
+set -eu
+
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+if command -v sshd >/dev/null 2>&1; then
+	sshd
+fi

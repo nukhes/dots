@@ -1,6 +1,7 @@
 apk update
 apk upgrade
 apk add <PACKAGES>
+# Core CLI & developer tools
 ca-certificates
 curl
 fd
@@ -13,22 +14,47 @@ python3
 ripgrep
 the_silver_searcher
 tmux
-# Suckless build dependencies (dwm, dmenu, st built from ~/src/suckless via ~/bin/suckless)
+file
+# Suckless build dependencies (dwm, dmenu, st, slstatus built via ~/bin/suckless)
 build-base
 pkgconf
 libx11-dev
 libxft-dev
 libxinerama-dev
-libxfixes
+libxfixes-dev
 fontconfig-dev
 freetype-dev
 font-dejavu
 ncurses
-dbus-x11
+# X11 server, session & clipboard
+xorg-server
+xinit
+xsetroot
 xrdb
 setxkbmap
+mesa-dri-gallium
+dbus-x11
+xclip
 udiskie
 xdg-utils
+shared-mime-info
+desktop-file-utils
+# Audio (PipeWire)
 pipewire
 pipewire-pulse
 wireplumber
+# Desktop apps & dark theme matching mimeapps.list
+thunar
+thunar-archive-plugin
+file-roller
+tumbler
+gvfs
+zathura
+zathura-pdf-mupdf
+ristretto
+mpv
+unzip
+zip
+7zip
+adwaita-icon-theme
+papirus-icon-theme

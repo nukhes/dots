@@ -19,11 +19,25 @@
 
 set -eu
 
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
+GPU_WORK_DIR=""
+cleanup_gpu_workdir() {
+    if [ -n "$GPU_WORK_DIR" ] && [ -d "$GPU_WORK_DIR" ]; then
+        rm -rf "$GPU_WORK_DIR"
+    fi
+}
+trap cleanup_gpu_workdir EXIT INT TERM HUP
+
 # ---------------------------------------------------------------------------
 # POSIX utilities (no bashisms, no hardcoded paths)
 # ---------------------------------------------------------------------------
 sh_quote() {
-    # Single-quote a string safely for POSIX sh eval
+    if command -v dots_sh_quote >/dev/null 2>&1; then
+        dots_sh_quote "$1"
+        return 0
+    fi
     printf "'"
     printf '%s' "$1" | sed "s/'/'\\\\''/g"
     printf "'"
@@ -34,6 +48,10 @@ emit_export() {
 }
 
 run_with_timeout() {
+    if command -v dots_run_timeout >/dev/null 2>&1; then
+        dots_run_timeout "$@"
+        return $?
+    fi
     _rwt_sec="$1"
     shift
     if command -v timeout >/dev/null 2>&1; then
@@ -44,7 +62,9 @@ run_with_timeout() {
 }
 
 detect_prefix() {
-    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
+    if command -v dots_detect_prefix >/dev/null 2>&1; then
+        dots_detect_prefix
+    elif [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then
         printf '%s\n' "$PREFIX"
     elif [ -d /data/data/com.termux/files/usr ]; then
         printf '%s\n' /data/data/com.termux/files/usr
@@ -54,6 +74,10 @@ detect_prefix() {
 }
 
 detect_tmpdir() {
+    if command -v dots_detect_tmpdir >/dev/null 2>&1; then
+        dots_detect_tmpdir "${1:-}"
+        return 0
+    fi
     _dt_prefix="${1:-$(detect_prefix)}"
     if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
         printf '%s\n' "$TMPDIR"
@@ -67,8 +91,21 @@ detect_tmpdir() {
 detect_platform() {
     if [ -e /system/bin/getprop ] || [ -n "${TERMUX_VERSION:-}" ]; then
         printf 'termux-android\n'
+        return 0
+    fi
+    if command -v dots_detect_os >/dev/null 2>&1; then
+        case "$(dots_detect_os)" in
+            *bsd*|dragonfly) printf 'posix-bsd\n' ;;
+            darwin)          printf 'darwin\n' ;;
+            nixos)           printf 'nixos\n' ;;
+            *)               printf 'posix-linux\n' ;;
+        esac
     else
-        printf 'posix-linux\n'
+        case "$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')" in
+            *bsd*|dragonfly) printf 'posix-bsd\n' ;;
+            darwin)          printf 'darwin\n' ;;
+            *)               printf 'posix-linux\n' ;;
+        esac
     fi
 }
 
@@ -200,7 +237,14 @@ probe_vulkan_icd() {
         return 0
     fi
 
-    _pvi_tmp="$(detect_tmpdir "${HOST_PREFIX:-}")/gpu-stack-vk.$$"
+    if [ -z "$GPU_WORK_DIR" ]; then
+        if command -v dots_mktemp_dir >/dev/null 2>&1; then
+            GPU_WORK_DIR="$(dots_mktemp_dir "gpu-stack" "$(detect_tmpdir "${HOST_PREFIX:-}")")"
+        else
+            GPU_WORK_DIR="$(mktemp -d "$(detect_tmpdir "${HOST_PREFIX:-}")/gpu-stack.XXXXXX")"
+        fi
+    fi
+    _pvi_tmp="$GPU_WORK_DIR/vk-probe.out"
     if ! run_with_timeout 6 env -u DISPLAY \
         VK_ICD_FILENAMES="$_pvi_icd" VK_DRIVER_FILES="$_pvi_icd" \
         vulkaninfo >"$_pvi_tmp" 2>/dev/null; then
@@ -420,11 +464,11 @@ resolve_stack() {
         resolve_virgl_args "$REQ_VIRGL"
     fi
 
-    # Check native Linux DRM availability (non-Android POSIX Linux)
+    # Check native DRM availability (non-Android Unix)
     HAS_NATIVE_DRM=0
-    if [ "$HOST_PLATFORM" = "posix-linux" ]; then
-        for _rs_node in /dev/dri/renderD*; do
-            if [ -r "$_rs_node" ] && [ -w "$_rs_node" ]; then
+    if [ "$HOST_PLATFORM" != "termux-android" ]; then
+        for _rs_node in /dev/dri/renderD* /dev/dri/card* /dev/drm*; do
+            if [ -e "$_rs_node" ]; then
                 HAS_NATIVE_DRM=1
                 break
             fi
@@ -465,9 +509,15 @@ resolve_stack() {
             ACTIVE_REASON="forced via mode=swrast"
             ;;
         auto)
-            if [ "$HAS_NATIVE_DRM" -eq 1 ]; then
+            if [ "$HOST_PLATFORM" != "termux-android" ]; then
+                # On desktop Linux, NixOS, BSD, and macOS, never override the system
+                # graphics stack with software rendering (supports DRM, NVIDIA, OpenBSD, X11).
                 ACTIVE_GL_BACKEND="native"
-                ACTIVE_REASON="native Linux DRM render node available"
+                if [ "$HAS_NATIVE_DRM" -eq 1 ]; then
+                    ACTIVE_REASON="native $HOST_PLATFORM graphics stack (DRM device present)"
+                else
+                    ACTIVE_REASON="native $HOST_PLATFORM graphics stack (leave system drivers untouched)"
+                fi
             elif [ -n "$ACTIVE_VK_ICD" ] && [ "$ACTIVE_VK_ZINK_CAPABLE" -eq 1 ]; then
                 case "$(basename "$ACTIVE_VK_ICD" | tr '[:upper:]' '[:lower:]')" in
                     freedreno_icd*|*turnip*)
@@ -532,9 +582,10 @@ cmd_env() {
     resolve_stack "${1:-}" "${2:-}"
 
     printf '# Generated by gpu-stack (%s)\n' "$ACTIVE_REASON"
-    printf 'unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE MESA_NO_ERROR MESA_EXTENSION_OVERRIDE VK_ICD_FILENAMES VK_DRIVER_FILES\n'
-
-    emit_export XDG_DATA_DIRS "$HOST_XDG_DATA_DIRS"
+    if [ "$HOST_PLATFORM" = "termux-android" ] || [ "$ACTIVE_GL_BACKEND" != "native" ]; then
+        printf 'unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE MESA_NO_ERROR MESA_EXTENSION_OVERRIDE VK_ICD_FILENAMES VK_DRIVER_FILES\n'
+        emit_export XDG_DATA_DIRS "$HOST_XDG_DATA_DIRS"
+    fi
     emit_export GPU_STACK_PLATFORM "$HOST_PLATFORM"
     emit_export GPU_STACK_BACKEND "$ACTIVE_GL_BACKEND"
     emit_export GPU_STACK_VULKAN_ICD "$ACTIVE_VK_ICD"
@@ -542,7 +593,7 @@ cmd_env() {
     emit_export GPU_STACK_VIRGL_BACKEND "$VIRGL_RESOLVED_BACKEND"
     emit_export GPU_STACK_REASON "$ACTIVE_REASON"
 
-    if [ -n "$ACTIVE_VK_ICD" ] && [ "$ACTIVE_GL_BACKEND" != "swrast" ]; then
+    if [ "$HOST_PLATFORM" = "termux-android" ] && [ -n "$ACTIVE_VK_ICD" ] && [ "$ACTIVE_GL_BACKEND" != "swrast" ]; then
         emit_export VK_ICD_FILENAMES "$ACTIVE_VK_ICD"
         emit_export VK_DRIVER_FILES "$ACTIVE_VK_ICD"
     fi

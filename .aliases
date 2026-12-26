@@ -2,7 +2,7 @@ alias config='git --git-dir=$HOME/.cfg/ --work-tree=$HOME'
 alias ll='ls -lah'
 alias gs='git status'
 
-upd() {
+upd() (
 	_priv=""
 	if [ "$(id -u)" -ne 0 ]; then
 		if command -v doas >/dev/null 2>&1; then
@@ -12,22 +12,38 @@ upd() {
 		fi
 	fi
 
+	_run() {
+		if [ -n "$_priv" ]; then
+			"$_priv" "$@"
+		else
+			"$@"
+		fi
+	}
+
 	if [ -n "${TERMUX_VERSION:-}" ] && command -v pkg >/dev/null 2>&1; then
 		pkg update && pkg upgrade
+	elif [ -e /etc/NIXOS ] && command -v nixos-rebuild >/dev/null 2>&1; then
+		_run nixos-rebuild switch --upgrade
 	elif command -v apk >/dev/null 2>&1; then
-		$_priv apk update && $_priv apk upgrade
+		_run apk update && _run apk upgrade
 	elif command -v apt-get >/dev/null 2>&1; then
-		$_priv apt-get update && $_priv apt-get upgrade
+		_run apt-get update && _run apt-get upgrade
 	elif command -v pacman >/dev/null 2>&1; then
-		$_priv pacman -Syu
+		_run pacman -Syu
 	elif command -v dnf >/dev/null 2>&1; then
-		$_priv dnf upgrade
+		_run dnf upgrade
+	elif command -v zypper >/dev/null 2>&1; then
+		_run zypper refresh && _run zypper update
 	elif command -v xbps-install >/dev/null 2>&1; then
-		$_priv xbps-install -Su
+		_run xbps-install -Su
+	elif command -v pkg_add >/dev/null 2>&1; then
+		_run pkg_add -u
 	elif command -v pkg >/dev/null 2>&1; then
-		$_priv pkg update && $_priv pkg upgrade
+		_run pkg update && _run pkg upgrade
+	elif command -v brew >/dev/null 2>&1; then
+		brew update && brew upgrade
 	else
 		printf 'upd: no supported package manager found\n' >&2
-		return 1
+		exit 1
 	fi
-}
+)
