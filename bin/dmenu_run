@@ -23,6 +23,45 @@ sh_quote() {
 	printf "'"
 }
 
+# Check if string contains any UNQUOTED shell control/pipeline operator
+has_unquoted_shell_ops() {
+	_hu_s="$1"
+	_hu_in_sq=0
+	_hu_in_dq=0
+	_hu_esc=0
+	while [ -n "$_hu_s" ]; do
+		_hu_c="${_hu_s%"${_hu_s#?}"}"
+		_hu_s="${_hu_s#?}"
+		if [ "$_hu_esc" -eq 1 ]; then
+			_hu_esc=0
+			continue
+		fi
+		if [ "$_hu_in_sq" -eq 1 ]; then
+			[ "$_hu_c" = "'" ] && _hu_in_sq=0
+			continue
+		fi
+		if [ "$_hu_in_dq" -eq 1 ]; then
+			case "$_hu_c" in
+				\\) _hu_esc=1 ;;
+				'"') _hu_in_dq=0 ;;
+				'`') return 0 ;;
+			esac
+			continue
+		fi
+		case "$_hu_c" in
+			\\) _hu_esc=1 ;;
+			"'") _hu_in_sq=1 ;;
+			'"') _hu_in_dq=1 ;;
+			';'|'|'|'&'|'<'|'>'|'('|')'|'`') return 0 ;;
+		esac
+	done
+	case "$1" in
+		*'$('*|*'
+'*) return 0 ;;
+	esac
+	return 1
+}
+
 cmd="$("$DMENU_PATH_BIN" | "$DMENU_BIN" "$@")" || exit 0
 
 # Trim leading whitespace
@@ -30,37 +69,38 @@ cmd="${cmd#"${cmd%%[! 	]*}"}"
 [ -n "$cmd" ] || exit 0
 
 first="${cmd%%[ 	]*}"
+# Strip surrounding quotes from first token if present
+case "$first" in
+	\"*\") first="${first#\"}"; first="${first%\"}" ;;
+	\'*\') first="${first#\'}"; first="${first%\'}" ;;
+esac
 base="${first##*/}"
 
 use_gpu=0
-if [ "$base" != "gpu" ] && [ -x "$GPU_BIN" ]; then
-	case "$cmd" in
-		*';'*|*'|'*|*'&&'*|*'||'*|*'<'*|*'>'*|*'`'*|*'$('*)
-			use_gpu=0
-			;;
-		*)
-			if "$GPU_BIN" --match "$base" >/dev/null 2>&1; then
-				use_gpu=1
-			fi
-			;;
-	esac
+if [ "$base" != "gpu" ] && [ -x "$GPU_BIN" ] && ! has_unquoted_shell_ops "$cmd"; then
+	if "$GPU_BIN" --match "$base" >/dev/null 2>&1; then
+		use_gpu=1
+	fi
 fi
+
+_detach=""
+command -v setsid >/dev/null 2>&1 && _detach="setsid"
 
 if [ "$use_gpu" -eq 1 ]; then
 	case "$cmd" in
-		*[[:space:]\'\"\\\$~*]*)
+		*[[:space:]\'\"\\\$~*\(\)\[\]\?\&]*)
 			if [ "${DMENU_RUN_DRY_RUN:-0}" = "1" ]; then
 				printf 'gpu-shell: %s\n' "$cmd"
 				exit 0
 			fi
-			sh -c "exec $(sh_quote "$GPU_BIN") $cmd" </dev/null &
+			$_detach sh -c "exec $(sh_quote "$GPU_BIN") $cmd" </dev/null &
 			;;
 		*)
 			if [ "${DMENU_RUN_DRY_RUN:-0}" = "1" ]; then
 				printf 'gpu-direct: %s %s\n' "$GPU_BIN" "$cmd"
 				exit 0
 			fi
-			"$GPU_BIN" "$cmd" </dev/null &
+			$_detach "$GPU_BIN" "$cmd" </dev/null &
 			;;
 	esac
 else

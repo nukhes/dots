@@ -1,11 +1,11 @@
 #!/bin/sh
-# xdg-open: Context-aware POSIX URL & file opener for Termux + dwm (X11).
+# xdg-open: Context-aware POSIX URL & file opener for Termux + dwm (X11) and Unix.
 #
 # - Inside an active X11 session (DISPLAY set & X11 socket reachable):
 #   dispatches URLs and files via XDG MIME / GLib GIO (mimeapps.list +
-#   ~/.local/share/applications), automatically hydrating GPU/HiDPI env if
-#   called from an external Termux shell.
-# - Outside X11 (or with --android / XDG_OPEN_ANDROID=1):
+#   ~/.local/share/applications), routing GPU-bound apps via `gpu --detached`
+#   so short-lived launchers like `gio open` never kill an on-demand VirGL bridge.
+# - Outside X11 on Termux (or --android / XDG_OPEN_ANDROID=1):
 #   falls back cleanly to Termux's native `termux-open` (Android intents).
 
 set -u
@@ -43,8 +43,6 @@ else
 fi
 DOC_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$DOC_TMPDIR/runtime-$(id -u)}"
 
-# Ensure XDG_DATA_DIRS includes $SYS_PREFIX/share so gio & xdg-mime find all
-# desktop entries and the shared-mime-info database.
 case ":${XDG_DATA_DIRS:-}:" in
     *":${SYS_PREFIX}/share:"*) ;;
     "::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
@@ -53,7 +51,7 @@ esac
 
 usage() {
     cat <<EOF
-Usage: $SCRIPT_NAME [OPTIONS] <file-or-url>
+Usage: $SCRIPT_NAME [OPTIONS] [--] <file-or-url> [...]
 
 Open files or URLs in the active X11/dwm desktop session (via XDG MIME / GIO),
 or fall back to Android intents (termux-open) when outside X11.
@@ -80,39 +78,52 @@ hydrate_session_env() {
     [ -n "${DISPLAY:-}" ] || return 0
     _hse_num="${DISPLAY#*:}"
     _hse_num="${_hse_num%%.*}"
+    case "$_hse_num" in *[!0-9]*|"") return 0 ;; esac
     _hse_env="$DOC_XDG_RUNTIME_DIR/dwm-gpu-${_hse_num}.env"
-    if [ -z "${GPU_STACK_BACKEND:-}" ] && [ -r "$_hse_env" ]; then
+    if [ -z "${GPU_STACK_BACKEND:-}" ] && [ -f "$_hse_env" ] && [ ! -L "$_hse_env" ] && [ -O "$_hse_env" ] && [ -r "$_hse_env" ]; then
         # shellcheck disable=SC1090
         . "$_hse_env"
     fi
 }
 
+# Portable percent-decoder for file:// URIs
+uri_percent_decode() {
+    case "$1" in
+        *%[0-9A-Fa-f][0-9A-Fa-f]*)
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$1" 2>/dev/null && return 0
+            fi
+            printf '%s\n' "$1" | sed 's/%20/ /g; s/%25/%/g'
+            ;;
+        *)
+            printf '%s\n' "$1"
+            ;;
+    esac
+}
+
 detect_mime() {
     _dm_target="$1"
     case "$_dm_target" in
-        http://*)
-            printf 'x-scheme-handler/http\n'
-            return 0
-            ;;
-        https://*)
-            printf 'x-scheme-handler/https\n'
-            return 0
-            ;;
-        mailto:*)
-            printf 'x-scheme-handler/mailto\n'
-            return 0
-            ;;
-        ftp://*)
-            printf 'x-scheme-handler/ftp\n'
-            return 0
-            ;;
         [a-zA-Z][a-zA-Z0-9+.-]*://*)
-            _dm_scheme="${_dm_target%%://*}"
+            _dm_scheme="$(printf '%s' "${_dm_target%%://*}" | tr '[:upper:]' '[:lower:]')"
             if [ "$_dm_scheme" != "file" ]; then
-                printf 'x-scheme-handler/%s\n' "$(printf '%s' "$_dm_scheme" | tr '[:upper:]' '[:lower:]')"
+                printf 'x-scheme-handler/%s\n' "$_dm_scheme"
                 return 0
             fi
-            _dm_target="${_dm_target#file://}"
+            _dm_path="${_dm_target#*://}"
+            # Strip optional localhost authority (file://localhost/path -> /path)
+            case "$_dm_path" in
+                localhost/*) _dm_path="${_dm_path#localhost}" ;;
+            esac
+            # Strip fragment/query before filesystem lookup
+            _dm_path="${_dm_path%%#*}"
+            _dm_path="${_dm_path%%\?*}"
+            _dm_target="$(uri_percent_decode "$_dm_path")"
+            ;;
+        mailto:*|about:*|chrome:*|tel:*)
+            _dm_scheme="$(printf '%s' "${_dm_target%%:*}" | tr '[:upper:]' '[:lower:]')"
+            printf 'x-scheme-handler/%s\n' "$_dm_scheme"
+            return 0
             ;;
     esac
 
@@ -121,7 +132,7 @@ detect_mime() {
         return 0
     fi
     if command -v gio >/dev/null 2>&1 && [ -e "$_dm_target" ]; then
-        _dm_m="$(gio info -a standard::content-type "$_dm_target" 2>/dev/null | sed -n 's/^[[:space:]]*standard::content-type:[[:space:]]*//p' | head -n 1)"
+        _dm_m="$(gio info -a standard::content-type -- "$_dm_target" 2>/dev/null | sed -n 's/^[[:space:]]*standard::content-type:[[:space:]]*//p' | head -n 1)"
         if [ -n "$_dm_m" ]; then
             printf '%s\n' "$_dm_m"
             return 0
@@ -135,7 +146,7 @@ detect_mime() {
         fi
     fi
     if command -v file >/dev/null 2>&1 && [ -e "$_dm_target" ]; then
-        _dm_m="$(file -b --mime-type "$_dm_target" 2>/dev/null || file -b -i "$_dm_target" 2>/dev/null | sed 's/;.*//' || true)"
+        _dm_m="$(file -b --mime-type -- "$_dm_target" 2>/dev/null || file -b -i -- "$_dm_target" 2>/dev/null | sed 's/;.*//' || true)"
         if [ -n "$_dm_m" ]; then
             printf '%s\n' "$_dm_m"
             return 0
@@ -161,9 +172,12 @@ is_termux() {
 }
 
 find_system_xdg_open() {
-    _fxo_old_ifs="$IFS"
-    IFS=:
-    for _fxo_dir in $PATH; do
+    _fxo_rest="${PATH:-}"
+    while [ -n "$_fxo_rest" ]; do
+        case "$_fxo_rest" in
+            *:*) _fxo_dir="${_fxo_rest%%:*}"; _fxo_rest="${_fxo_rest#*:}" ;;
+            *)   _fxo_dir="$_fxo_rest"; _fxo_rest="" ;;
+        esac
         [ -n "$_fxo_dir" ] || _fxo_dir="."
         _fxo_cand="${_fxo_dir%/}/xdg-open"
         if [ -x "$_fxo_cand" ] && [ ! -d "$_fxo_cand" ]; then
@@ -179,12 +193,10 @@ find_system_xdg_open() {
                     *termux-open*) continue ;;
                 esac
             fi
-            IFS="$_fxo_old_ifs"
             printf '%s\n' "$_fxo_cand"
             return 0
         fi
     done
-    IFS="$_fxo_old_ifs"
     return 1
 }
 
@@ -201,7 +213,7 @@ open_system() {
         exec "$_os_sys" "$@"
     fi
     if command -v gio >/dev/null 2>&1; then
-        exec gio open "$@"
+        exec gio open -- "$@"
     fi
     if command -v open >/dev/null 2>&1; then
         exec open "$@"
@@ -210,19 +222,74 @@ open_system() {
     exit 1
 }
 
+# Parse Exec= inside [Desktop Entry] section, handling quotes and `env VAR=val` wrappers
 resolve_desktop_exec_bin() {
     _rde_id="$1"
     [ -n "$_rde_id" ] && [ "$_rde_id" != "none" ] || return 1
-    for _rde_dir in "${XDG_DATA_HOME:-$HOME/.local/share}/applications" "$SYS_PREFIX/share/applications" /usr/local/share/applications /usr/share/applications; do
-        _rde_f="$_rde_dir/$_rde_id"
-        [ -r "$_rde_f" ] || continue
-        _rde_exec="$(sed -n 's/^Exec=//p' "$_rde_f" | head -n 1)"
-        [ -n "$_rde_exec" ] || return 1
-        _rde_tok="${_rde_exec%%[ 	]*}"
-        _rde_tok="${_rde_tok#\"}"
-        _rde_tok="${_rde_tok%\"}"
-        printf '%s\n' "${_rde_tok##*/}"
-        return 0
+
+    _rde_dirs="${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-${SYS_PREFIX}/share:/usr/local/share:/usr/share}"
+    _rde_found=""
+    while [ -n "$_rde_dirs" ]; do
+        case "$_rde_dirs" in
+            *:*) _rde_base="${_rde_dirs%%:*}"; _rde_dirs="${_rde_dirs#*:}" ;;
+            *)   _rde_base="$_rde_dirs"; _rde_dirs="" ;;
+        esac
+        [ -n "$_rde_base" ] || continue
+        if [ -r "${_rde_base%/}/applications/$_rde_id" ]; then
+            _rde_found="${_rde_base%/}/applications/$_rde_id"
+            break
+        fi
+    done
+    [ -n "$_rde_found" ] || return 1
+
+    _rde_exec="$(awk '
+        /^\[Desktop Entry\]/ { in_de=1; next }
+        /^\[/                { in_de=0; next }
+        in_de && /^Exec=/    { sub(/^Exec=/, ""); print; exit }
+    ' "$_rde_found")"
+    [ -n "$_rde_exec" ] || return 1
+
+    # Walk tokens skipping `env`, `env` flags, and `VAR=val` assignments
+    while [ -n "$_rde_exec" ]; do
+        _rde_exec="${_rde_exec#"${_rde_exec%%[! 	]*}"}"
+        case "$_rde_exec" in
+            \"*)
+                _rde_rest="${_rde_exec#\"}"
+                _rde_tok="${_rde_rest%%\"*}"
+                _rde_exec="${_rde_rest#*\"}"
+                ;;
+            \'*)
+                _rde_rest="${_rde_exec#\'}"
+                _rde_tok="${_rde_rest%%\'*}"
+                _rde_exec="${_rde_rest#*\'}"
+                ;;
+            *)
+                _rde_tok="${_rde_exec%%[ 	]*}"
+                if [ "$_rde_tok" = "$_rde_exec" ]; then
+                    _rde_exec=""
+                else
+                    _rde_exec="${_rde_exec#"$_rde_tok"}"
+                fi
+                ;;
+        esac
+        _rde_base_tok="${_rde_tok##*/}"
+        case "$_rde_base_tok" in
+            env) continue ;;
+            -u|-C|-S)
+                # Skip flag + its argument
+                _rde_exec="${_rde_exec#"${_rde_exec%%[! 	]*}"}"
+                _rde_skip="${_rde_exec%%[ 	]*}"
+                _rde_exec="${_rde_exec#"$_rde_skip"}"
+                continue
+                ;;
+            -*) continue ;;
+            *=*) continue ;;
+            "") return 1 ;;
+            *)
+                printf '%s\n' "$_rde_base_tok"
+                return 0
+                ;;
+        esac
     done
     return 1
 }
@@ -242,10 +309,11 @@ open_x11_one() {
             fi
         fi
         if [ "$_ox_use_gpu" -eq 1 ]; then
-            if "$_ox_gpu" gio open "$_ox_target" >/dev/null 2>&1; then
+            # --detached ensures VirGL survives after `gio open` spawns the app and exits
+            if "$_ox_gpu" --detached gio open -- "$_ox_target" >/dev/null; then
                 return 0
             fi
-        elif gio open "$_ox_target" >/dev/null 2>&1; then
+        elif gio open -- "$_ox_target" >/dev/null; then
             return 0
         fi
     fi
@@ -257,7 +325,7 @@ open_x11_one() {
                 [ -n "$_ox_br" ] || continue
                 if command -v "$_ox_br" >/dev/null 2>&1; then
                     if [ -x "$_ox_gpu" ] && "$_ox_gpu" --match "$_ox_br" >/dev/null 2>&1; then
-                        nohup "$_ox_gpu" "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
+                        nohup "$_ox_gpu" --detached "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
                     else
                         nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
                     fi
@@ -268,7 +336,7 @@ open_x11_one() {
     esac
 
     if [ -d "$_ox_target" ] && command -v thunar >/dev/null 2>&1; then
-        nohup thunar "$_ox_target" >/dev/null 2>&1 </dev/null &
+        nohup thunar -- "$_ox_target" >/dev/null 2>&1 </dev/null &
         return 0
     fi
 
@@ -304,7 +372,13 @@ main() {
             --resolve) _m_resolve=1; shift ;;
             -h|--help) usage; exit 0 ;;
             --)        shift; break ;;
-            -*)        printf '%s: unknown option: %s\n' "$SCRIPT_NAME" "$1" >&2; exit 2 ;;
+            -*)
+                if [ -e "$1" ]; then
+                    break
+                fi
+                printf '%s: unknown option: %s\n' "$SCRIPT_NAME" "$1" >&2
+                exit 2
+                ;;
             *)         break ;;
         esac
     done

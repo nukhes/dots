@@ -33,11 +33,14 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -70,17 +73,43 @@ def detect_tmpdir() -> str:
     return "/tmp"
 
 
+def _is_private_owned_dir(p: Path) -> bool:
+    try:
+        st = os.lstat(str(p))
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and os.access(str(p), os.W_OK | os.X_OK)
+
+
 def get_runtime_dir() -> Path:
+    tmp_norm = detect_tmpdir().rstrip("/")
     rdir = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
-    if not rdir or rdir in ("/tmp", "/var/tmp"):
-        rdir = f"{detect_tmpdir().rstrip('/')}/runtime-{os.getuid()}"
-    p = Path(rdir)
-    if not p.exists():
+    if not rdir or rdir in ("/tmp", "/var/tmp", tmp_norm) or not _is_private_owned_dir(Path(rdir)):
+        cand = Path(f"{tmp_norm}/runtime-{os.getuid()}")
+        if not cand.exists() and not cand.is_symlink():
+            old_umask = os.umask(0o077)
+            try:
+                cand.mkdir(parents=True, exist_ok=True, mode=0o700)
+            finally:
+                os.umask(old_umask)
+        if _is_private_owned_dir(cand):
+            try:
+                os.chmod(str(cand), 0o700)
+                return cand
+            except OSError:
+                pass
+        # Safe private fallback if /tmp/runtime-<uid> is untrusted
+        fb = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "runtime"
         old_umask = os.umask(0o077)
         try:
-            p.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fb.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(str(fb), 0o700)
+        except OSError:
+            pass
         finally:
             os.umask(old_umask)
+        return fb
+    p = Path(rdir)
     try:
         os.chmod(str(p), 0o700)
     except OSError:
@@ -129,19 +158,24 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def write_cache(data: bytes) -> None:
     p = cache_path()
-    tmp = p.with_suffix(f".tmp.{os.getpid()}")
+    tmp_path: Optional[str] = None
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_path = tempfile.mkstemp(prefix=".termux-clip.", dir=str(p.parent))
         try:
+            os.fchmod(fd, 0o600)
             _write_all(fd, data)
         finally:
             os.close(fd)
-        os.replace(str(tmp), str(p))
+        os.replace(tmp_path, str(p))
+        tmp_path = None
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -182,10 +216,21 @@ class TermuxAPIBridge:
                 if out.startswith("package:"):
                     self._apk_installed = True
                     return True
-                # If `cmd package path` worked for com.termux.x11 or returned rc=0/1 empty,
-                # com.termux.api APK is genuinely absent.
+                # Control check: confirm `cmd package path` is allowed on this ROM before declaring absent
+                ctrl = subprocess.run(
+                    [cmd_bin, "package", "path", "com.termux"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                    check=False,
+                )
+                if ctrl.stdout.decode("utf-8", "ignore").strip().startswith("package:"):
+                    self._apk_installed = False
+                    self._last_error = "com.termux.api APK not installed"
+                    return False
+                # `cmd package` itself blocked by Android SELinux/SDK; check APK dir or treat conservatively
                 self._apk_installed = False
-                self._last_error = "com.termux.api APK not installed"
+                self._last_error = "com.termux.api APK unverified (cmd package restricted)"
                 return False
             except Exception:
                 pass
@@ -489,6 +534,7 @@ class X11ClipboardClient:
         self.ATOM_CLIP_PROP = self.intern("TERMUX_CLIP_DATA")
         self.ATOM_TS_PROP = self.intern("TERMUX_CLIP_TS")
         self._incr_transfers: dict[tuple[int, int], tuple[bytes, int, int, float]] = {}
+        self._deferred_events: deque[XEvent] = deque()
 
         self.supported_text_targets = (
             self.ATOM_UTF8_STRING,
@@ -611,13 +657,16 @@ class X11ClipboardClient:
             self.x11.XNextEvent(self.dpy, ctypes.byref(ev))
             if ev.type == PROPERTY_NOTIFY and ev.xproperty.window == self.win and ev.xproperty.atom == self.ATOM_TS_PROP:
                 return int(ev.xproperty.time)
+            # Never discard queued X11 events (SelectionRequest, XFixes, INCR PropertyNotify)
+            self._deferred_events.append(ev)
         return CURRENT_TIME
 
-    def set_owner(self, selection: int, win: Optional[int] = None, timestamp: int = CURRENT_TIME) -> None:
+    def set_owner(self, selection: int, win: Optional[int] = None, timestamp: int = CURRENT_TIME) -> int:
         target_win = self.win if win is None else win
         ts = timestamp if timestamp != CURRENT_TIME else self.get_server_timestamp()
         self.x11.XSetSelectionOwner(self.dpy, selection, target_win, ts)
         self.x11.XFlush(self.dpy)
+        return ts
 
     def _read_property_bytes(self, prop: int, delete: bool = True) -> tuple[int, bytes]:
         actual_type = c_ulong(0)
@@ -710,6 +759,10 @@ class X11ClipboardClient:
                     on_xfixes(ev.xfixes_selection)
                     continue
 
+                if ev.type == PROPERTY_NOTIFY and ev.xproperty.state == PROPERTY_DELETE:
+                    self.handle_incr_property_notify(ev.xproperty)
+                    continue
+
                 if not incr_mode and ev.type == SELECTION_NOTIFY:
                     xs = ev.xselection
                     if xs.selection != selection:
@@ -722,6 +775,11 @@ class X11ClipboardClient:
                         incr_mode = True
                         deadline = time.monotonic() + max(timeout, 2.0)
                         continue
+                    if target == XA_STRING:
+                        try:
+                            raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            raw = raw.decode("latin-1").encode("utf-8")
                     return raw
 
                 if incr_mode and ev.type == PROPERTY_NOTIFY:
@@ -729,14 +787,27 @@ class X11ClipboardClient:
                     if xp.atom == self.ATOM_CLIP_PROP and xp.state == PROPERTY_NEW_VALUE:
                         _, chunk = self._read_property_bytes(self.ATOM_CLIP_PROP, delete=True)
                         if not chunk:
-                            return b"".join(incr_chunks)
-                        if incr_total + len(chunk) <= MAX_CLIP_BYTES:
-                            incr_chunks.append(chunk)
-                            incr_total += len(chunk)
+                            out = b"".join(incr_chunks)
+                            if target == XA_STRING:
+                                try:
+                                    out.decode("utf-8")
+                                except UnicodeDecodeError:
+                                    out = out.decode("latin-1").encode("utf-8")
+                            return out
+                        if incr_total < MAX_CLIP_BYTES:
+                            take = chunk[: MAX_CLIP_BYTES - incr_total]
+                            incr_chunks.append(take)
+                            incr_total += len(take)
                         deadline = time.monotonic() + 1.0
 
             if incr_mode and incr_chunks:
-                return b"".join(incr_chunks)
+                out = b"".join(incr_chunks)
+                if target == XA_STRING:
+                    try:
+                        out.decode("utf-8")
+                    except UnicodeDecodeError:
+                        out = out.decode("latin-1").encode("utf-8")
+                return out
             if not got_notify:
                 # Owner didn't respond within timeout; don't stall on second target
                 return None
@@ -853,6 +924,12 @@ class X11ClipboardClient:
         self.x11.XFlush(self.dpy)
         if not chunk:
             self._incr_transfers.pop(key, None)
+            # Stop watching foreign window properties once no INCR transfer remains for it
+            if not any(w == int(xp.window) for (w, _) in self._incr_transfers):
+                try:
+                    self.x11.XSelectInput(self.dpy, xp.window, 0)
+                except Exception:
+                    pass
         else:
             self._incr_transfers[key] = (
                 payload,
@@ -868,6 +945,17 @@ class X11ClipboardClient:
         stale = [k for k, v in self._incr_transfers.items() if v[3] < now]
         for k in stale:
             self._incr_transfers.pop(k, None)
+            win = k[0]
+            if not any(w == win for (w, _) in self._incr_transfers):
+                try:
+                    self.x11.XSelectInput(self.dpy, win, 0)
+                except Exception:
+                    pass
+
+    def next_incr_expiry(self) -> Optional[float]:
+        if not self._incr_transfers:
+            return None
+        return min(v[3] for v in self._incr_transfers.values())
 
     def close(self) -> None:
         if self.dpy:
@@ -884,10 +972,14 @@ class X11ClipboardClient:
 # ---------------------------------------------------------------------------
 # Request:  4-byte big-endian length + cmd_byte (b'G', b'S', b'P', b'C') + payload
 # Response: 4-byte big-endian length + status_byte (b'O' or b'E') + payload
-def _recv_exact(conn: socket.socket, n: int) -> Optional[bytes]:
+def _recv_exact(conn: socket.socket, n: int, deadline: float) -> Optional[bytes]:
     chunks = []
     rem = n
     while rem > 0:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        conn.settimeout(left)
         part = conn.recv(rem)
         if not part:
             return None
@@ -901,20 +993,23 @@ def ipc_send_msg(conn: socket.socket, code: bytes, payload: bytes = b"") -> None
     conn.sendall(struct.pack("!I", len(body)) + body)
 
 
-def ipc_recv_msg(conn: socket.socket, max_len: int = MAX_CLIP_BYTES + 64) -> Optional[tuple[bytes, bytes]]:
-    hdr = _recv_exact(conn, 4)
+def ipc_recv_msg(
+    conn: socket.socket, max_len: int = MAX_CLIP_BYTES + 64, timeout: float = 3.0
+) -> Optional[tuple[bytes, bytes]]:
+    deadline = time.monotonic() + timeout
+    hdr = _recv_exact(conn, 4, deadline)
     if not hdr:
         return None
     (length,) = struct.unpack("!I", hdr)
     if length < 1 or length > max_len:
         return None
-    body = _recv_exact(conn, length)
+    body = _recv_exact(conn, length, deadline)
     if not body:
         return None
     return body[:1], body[1:]
 
 
-def ipc_request(sock_path: Path, code: bytes, payload: bytes = b"", timeout: float = 1.5) -> Optional[tuple[bytes, bytes]]:
+def ipc_request(sock_path: Path, code: bytes, payload: bytes = b"", timeout: float = 3.0) -> Optional[tuple[bytes, bytes]]:
     if not sock_path.exists():
         return None
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -922,7 +1017,7 @@ def ipc_request(sock_path: Path, code: bytes, payload: bytes = b"", timeout: flo
     try:
         s.connect(str(sock_path))
         ipc_send_msg(s, code, payload)
-        return ipc_recv_msg(s)
+        return ipc_recv_msg(s, timeout=timeout)
     except OSError:
         return None
     finally:
@@ -941,12 +1036,20 @@ class ClipboardBridgeDaemon:
         self.sync_primary = sync_primary
         self.sock_path = socket_path_for(self.display_str)
         self.lock_path = self.sock_path.with_suffix(".lock")
+        self._sock_ino: Optional[int] = None
         self._lock_fd = self._acquire_singleton_lock()
-        self.x11 = X11ClipboardClient(
-            self.display_str,
-            retries=15,
-            on_io_error=self._cleanup_runtime_files,
-        )
+        try:
+            self.x11 = X11ClipboardClient(
+                self.display_str,
+                retries=15,
+                on_io_error=self._cleanup_runtime_files,
+            )
+        except Exception:
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            raise
         self.api = TermuxAPIBridge()
 
         # Non-blocking coalescing background pusher for Termux:API
@@ -959,7 +1062,7 @@ class ClipboardBridgeDaemon:
 
         self.running = True
         self.started_at = time.time()
-        self.owner_ts = int(time.time() * 1000) & 0xFFFFFFFF
+        self.owner_ts = self.x11.get_server_timestamp()
 
         self.buffer: bytes = b""
         self.buffer_hash: str = ""
@@ -973,27 +1076,38 @@ class ClipboardBridgeDaemon:
         self.server_sock = self._create_ipc_server()
 
     def _acquire_singleton_lock(self) -> int:
-        old_umask = os.umask(0o077)
-        try:
-            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        finally:
-            os.umask(old_umask)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        # Loop-verify lockfile inode after flock so external deletion cannot break exclusivity
+        for _ in range(5):
+            old_umask = os.umask(0o077)
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            finally:
+                os.umask(old_umask)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                raise RuntimeError(f"daemon already running for {self.display_str} ({self.lock_path})")
+            try:
+                fd_ino = os.fstat(fd).st_ino
+                path_ino = os.stat(str(self.lock_path)).st_ino
+                if fd_ino == path_ino:
+                    os.ftruncate(fd, 0)
+                    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                    return fd
+            except OSError:
+                pass
             os.close(fd)
-            raise RuntimeError(f"daemon already running for {self.display_str} ({self.lock_path})")
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-        return fd
+        raise RuntimeError(f"failed to acquire stable lock on {self.lock_path}")
 
     def _cleanup_runtime_files(self) -> None:
+        # Never unlink self.lock_path (prevents flock inode race).
+        # Unlink sock_path ONLY if its inode still matches our bound socket.
         try:
-            self.sock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
-            self.lock_path.unlink(missing_ok=True)
+            if self._sock_ino is not None:
+                st = os.lstat(str(self.sock_path))
+                if st.st_ino == self._sock_ino:
+                    self.sock_path.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -1026,6 +1140,7 @@ class ClipboardBridgeDaemon:
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(self.sock_path))
             os.chmod(str(self.sock_path), 0o600)
+            self._sock_ino = os.lstat(str(self.sock_path)).st_ino
             srv.listen(16)
             srv.setblocking(False)
             return srv
@@ -1049,15 +1164,18 @@ class ClipboardBridgeDaemon:
             self.buffer_hash = h
             self.last_source = source
             self.sync_count += 1
-            self.owner_ts = int(time.time() * 1000) & 0xFFFFFFFF
             write_cache(data)
 
         if claim_clipboard and (changed or self.x11.get_owner(self.x11.ATOM_CLIPBOARD) != self.x11.win):
-            self.x11.set_owner(self.x11.ATOM_CLIPBOARD)
+            ts = self.x11.set_owner(self.x11.ATOM_CLIPBOARD)
+            if ts != CURRENT_TIME:
+                self.owner_ts = ts
         if claim_primary and self.sync_primary and (
             changed or self.x11.get_owner(self.x11.ATOM_PRIMARY) != self.x11.win
         ):
-            self.x11.set_owner(self.x11.ATOM_PRIMARY)
+            ts = self.x11.set_owner(self.x11.ATOM_PRIMARY)
+            if ts != CURRENT_TIME:
+                self.owner_ts = ts
 
         if changed and push_api and self.api.is_available():
             self._enqueue_api_push(data)
@@ -1226,19 +1344,24 @@ class ClipboardBridgeDaemon:
             except OSError:
                 pass
 
+    def _dispatch_event(self, ev: XEvent, xf_sel_type: int) -> None:
+        if ev.type == SELECTION_REQUEST:
+            self._on_selection_request(ev.xselectionrequest)
+        elif ev.type == PROPERTY_NOTIFY:
+            self.x11.handle_incr_property_notify(ev.xproperty)
+        elif ev.type == SELECTION_CLEAR:
+            pass  # XFixes notifies us cleanly with the new owner
+        elif self.x11.has_xfixes and ev.type == xf_sel_type:
+            self._handle_xfixes_selection(ev.xfixes_selection)
+
     def _drain_x11_events(self) -> None:
         xf_sel_type = self.x11.xfixes_event_base + XFIXES_SELECTION_NOTIFY
+        while self.x11._deferred_events:
+            self._dispatch_event(self.x11._deferred_events.popleft(), xf_sel_type)
         while self.x11.x11.XPending(self.x11.dpy) > 0:
             ev = XEvent()
-            self.x11.x11.XNextEvent(self.x11.dpy, ctypes.byref(ev))
-            if ev.type == SELECTION_REQUEST:
-                self._on_selection_request(ev.xselectionrequest)
-            elif ev.type == PROPERTY_NOTIFY:
-                self.x11.handle_incr_property_notify(ev.xproperty)
-            elif ev.type == SELECTION_CLEAR:
-                pass  # XFixes notifies us cleanly with the new owner
-            elif self.x11.has_xfixes and ev.type == xf_sel_type:
-                self._handle_xfixes_selection(ev.xfixes_selection)
+            self.x11.x11.XNextEvent(self.dpy if hasattr(self, "dpy") else self.x11.dpy, ctypes.byref(ev))
+            self._dispatch_event(ev, xf_sel_type)
         self.x11.prune_stale_incr()
 
     def run(self) -> None:
@@ -1264,8 +1387,13 @@ class ClipboardBridgeDaemon:
                 self._process_pending_reads()
 
                 timeout: Optional[float] = None
+                now = time.monotonic()
                 if self._pending_primary_at is not None:
-                    timeout = max(0.01, self._pending_primary_at - time.monotonic())
+                    timeout = max(0.01, self._pending_primary_at - now)
+                incr_exp = self.x11.next_incr_expiry()
+                if incr_exp is not None:
+                    rem = max(0.05, incr_exp - now)
+                    timeout = rem if timeout is None else min(timeout, rem)
 
                 try:
                     ready, _, _ = select.select([x11_fd, srv_fd], [], [], timeout)
