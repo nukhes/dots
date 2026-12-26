@@ -1,39 +1,126 @@
 #!/bin/sh
-# gpu: POSIX on-demand hardware GPU wrapper (virpipe -> VirGL native GLES -> Mali).
-# On non-Termux Unix (Linux/NixOS/BSD/macOS), executes the command unchanged.
+# gpu: POSIX on-demand hardware GPU launcher & app-binding policy engine.
+#
+# - Termux/Android: hydrates active session snapshot when needed, respects
+#   turnip/zink/virgl/swrast backends, and enables virpipe -> VirGL (native
+#   GLES) -> Mali acceleration + optimized Chromium flags on demand.
+# - Non-Termux Unix (Linux/NixOS/BSD/macOS): executes the command unchanged
+#   (or delegates to $GPU_OFFLOAD_CMD if explicitly configured, e.g. prime-run).
+# - App binding policy: reads ~/.config/gpu/apps.conf (+ optional untracked
+#   ~/.config/gpu/apps.local.conf with '!pattern' opt-out support).
 
 set -eu
-
-if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-	printf 'Usage: gpu <command> [args...]\n' >&2
-	[ $# -eq 0 ] && exit 1
-	exit 0
-fi
-
-[ "$1" = "--" ] && shift
-[ $# -gt 0 ] || { printf 'gpu: missing command\n' >&2; exit 1; }
-
-if [ ! -e /system/bin/getprop ] && [ -z "${TERMUX_VERSION:-}" ] && [ ! -d /data/data/com.termux/files/usr ]; then
-	exec "$@"
-fi
 
 # shellcheck disable=SC1091
 [ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
 
-if command -v dots_detect_prefix >/dev/null 2>&1; then
-	SYS_PREFIX="$(dots_detect_prefix)"
-	TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
-else
-	SYS_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
-	TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
-fi
-export TMPDIR
+GPU_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gpu"
+GPU_APPS_CONFIG="${GPU_APPS_CONFIG:-$GPU_CONFIG_DIR/apps.conf}"
+GPU_APPS_LOCAL_CONFIG="${GPU_APPS_LOCAL_CONFIG:-$GPU_CONFIG_DIR/apps.local.conf}"
 
-case ":${XDG_DATA_DIRS:-}:" in
-	*":${SYS_PREFIX}/share:"*) ;;
-	"::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
-	*)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
-esac
+usage() {
+	cat <<'EOF'
+Usage:
+  gpu [--dry-run] [--auto] [--] <command> [args...]
+  gpu --match <command>
+  gpu --list
+  gpu -h | --help
+
+Options:
+  --auto       Accelerate only if <command> matches ~/.config/gpu/apps.conf
+               (plus optional ~/.config/gpu/apps.local.conf); else exec as-is
+  --match CMD  Exit 0 if CMD matches the GPU app registry, 1 otherwise
+  --list       Print effective app-binding rules from config files
+  --dry-run    Print resolved backend, environment, and command without running
+  -h, --help   Show this help message
+
+Environment overrides:
+  GPU_APPS_CONFIG               Primary app-list file (default: ~/.config/gpu/apps.conf)
+  GPU_APPS_LOCAL_CONFIG         Local override file (default: ~/.config/gpu/apps.local.conf)
+  GPU_MODE / DWM_GPU_MODE       auto | virgl | zink | turnip | native | swrast
+  GPU_VIRGL_BACKEND             auto | native | angle-vulkan | angle-null | angle-gl
+  GPU_VIRGL_SOCKET              Custom VirGL Unix socket path
+  GPU_VK_ICD / DWM_VK_ICD       Explicit Vulkan ICD manifest JSON
+  GPU_CHROMIUM_FLAGS_OVERRIDE   Explicit Chromium flags (replaces auto-composed flags)
+  GPU_OFFLOAD_CMD               Optional offload prefix on Linux/BSD (e.g. "prime-run")
+EOF
+}
+
+is_termux_android() {
+	[ -e /system/bin/getprop ] || [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux/files/usr ]
+}
+
+# Pure POSIX whitespace trimmer (no external forks)
+trim_line() {
+	_tl="${1%%#*}"
+	_tl="${_tl#"${_tl%%[! 	]*}"}"
+	_tl="${_tl%"${_tl##*[! 	]}"}"
+	printf '%s\n' "$_tl"
+}
+
+app_matches_registry() {
+	_amr_cmd="${1##*/}"
+	[ -n "$_amr_cmd" ] || return 1
+	_amr_matched=0
+
+	for _amr_file in "$GPU_APPS_CONFIG" "$GPU_APPS_LOCAL_CONFIG"; do
+		[ -r "$_amr_file" ] || continue
+		while IFS= read -r _amr_raw || [ -n "$_amr_raw" ]; do
+			_amr_line="${_amr_raw%%#*}"
+			_amr_line="${_amr_line#"${_amr_line%%[! 	]*}"}"
+			_amr_line="${_amr_line%"${_amr_line##*[! 	]}"}"
+			[ -n "$_amr_line" ] || continue
+			case "$_amr_line" in
+				!*)
+					_amr_pat="${_amr_line#!}"
+					[ -n "$_amr_pat" ] || continue
+					# shellcheck disable=SC2254
+					case "$_amr_cmd" in
+						$_amr_pat) _amr_matched=0 ;;
+					esac
+					;;
+				*)
+					# shellcheck disable=SC2254
+					case "$_amr_cmd" in
+						$_amr_line) _amr_matched=1 ;;
+					esac
+					;;
+			esac
+		done <"$_amr_file"
+	done
+
+	[ "$_amr_matched" -eq 1 ]
+}
+
+list_registry() {
+	_lr_any=0
+	for _lr_file in "$GPU_APPS_CONFIG" "$GPU_APPS_LOCAL_CONFIG"; do
+		[ -r "$_lr_file" ] || continue
+		while IFS= read -r _lr_raw || [ -n "$_lr_raw" ]; do
+			_lr_line="$(trim_line "$_lr_raw")"
+			[ -n "$_lr_line" ] || continue
+			printf '%s\n' "$_lr_line"
+			_lr_any=1
+		done <"$_lr_file"
+	done
+	[ "$_lr_any" -eq 1 ] || return 0
+}
+
+hydrate_session_env() {
+	[ -z "${GPU_STACK_BACKEND:-}" ] || return 0
+	[ -n "${DISPLAY:-}" ] || return 0
+	_hse_num="${DISPLAY#*:}"
+	_hse_num="${_hse_num%%.*}"
+	case "$_hse_num" in
+		*[!0-9]*|"") return 0 ;;
+	esac
+	_hse_rt="${XDG_RUNTIME_DIR:-$TMPDIR/runtime-$(id -u)}"
+	_hse_env="$_hse_rt/dwm-gpu-${_hse_num}.env"
+	if [ -r "$_hse_env" ]; then
+		# shellcheck disable=SC1090
+		. "$_hse_env"
+	fi
+}
 
 resolve_vk_icd() {
 	for _cand in "${GPU_VK_ICD:-}" "${DWM_VK_ICD:-}" "${VK_ICD_FILENAMES:-}" "${GPU_STACK_VULKAN_ICD:-}"; do
@@ -51,20 +138,87 @@ resolve_vk_icd() {
 	return 1
 }
 
-VK_ICD="$(resolve_vk_icd || true)"
-if [ -n "$VK_ICD" ]; then
-	export VK_ICD_FILENAMES="$VK_ICD"
-	export VK_DRIVER_FILES="$VK_ICD"
-fi
+# Compose deduplicated, backend-tailored Chromium acceleration flags.
+# Preserves user/session flags (HiDPI scale, dark mode, etc.) while replacing
+# conflicting --use-gl=* / --use-angle=* tokens cleanly.
+compose_chromium_flags() {
+	_ccf_backend="$1"
 
-VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
+	if [ -n "${GPU_CHROMIUM_FLAGS_OVERRIDE:-}" ]; then
+		CHROMIUM_USER_FLAGS="$GPU_CHROMIUM_FLAGS_OVERRIDE"
+		export CHROMIUM_USER_FLAGS
+		return 0
+	fi
+
+	_ccf_existing="${CHROMIUM_USER_FLAGS:-}"
+	_ccf_out=""
+
+	# Strip conflicting GL/ANGLE backend switches from inherited flags
+	set -f
+	for _ccf_tok in $_ccf_existing; do
+		case "$_ccf_tok" in
+			--use-gl=*|--use-angle=*) continue ;;
+		esac
+		case " $_ccf_out " in
+			*" $_ccf_tok "*) ;;
+			*) _ccf_out="${_ccf_out:+$_ccf_out }$_ccf_tok" ;;
+		esac
+	done
+
+	_ccf_req="--ozone-platform=x11"
+	if is_termux_android; then
+		_ccf_req="--no-sandbox $_ccf_req"
+	fi
+
+	case "$_ccf_backend" in
+		virgl)
+			_ccf_req="$_ccf_req --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0 --enable-smooth-scrolling"
+			;;
+		turnip|zink)
+			_ccf_req="$_ccf_req --use-gl=angle --use-angle=gl --ignore-gpu-blocklist --enable-gpu-rasterization --enable-smooth-scrolling"
+			;;
+	esac
+
+	for _ccf_flag in $_ccf_req; do
+		case " $_ccf_out " in
+			*" $_ccf_flag "*) ;;
+			*) _ccf_out="${_ccf_out:+$_ccf_out }$_ccf_flag" ;;
+		esac
+	done
+	set +f
+
+	CHROMIUM_USER_FLAGS="$_ccf_out"
+	export CHROMIUM_USER_FLAGS
+}
+
+VIRGL_SOCKET=""
 VIRGL_PID=""
 VIRGL_OWN_PGID=0
 
 virgl_ready() {
 	[ -S "$VIRGL_SOCKET" ] || return 1
+
+	# Check supervisor PID file first when using the default socket
+	if [ -z "${GPU_VIRGL_SOCKET:-}" ] && [ -n "${DISPLAY:-}" ]; then
+		_vr_num="${DISPLAY#*:}"
+		_vr_num="${_vr_num%%.*}"
+		_vr_rt="${XDG_RUNTIME_DIR:-$TMPDIR/runtime-$(id -u)}"
+		_vr_pf="$_vr_rt/dwm-virgl-${_vr_num}.pid"
+		if [ -r "$_vr_pf" ]; then
+			_vr_pid=""
+			IFS= read -r _vr_pid <"$_vr_pf" || _vr_pid=""
+			if [ -n "$_vr_pid" ] && kill -0 "$_vr_pid" 2>/dev/null; then
+				return 0
+			fi
+		fi
+	fi
+
 	if command -v pgrep >/dev/null 2>&1; then
-		pgrep -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || return 1
+		if [ -n "${GPU_VIRGL_SOCKET:-}" ]; then
+			pgrep -f "virgl_test_server.*${VIRGL_SOCKET}" >/dev/null 2>&1 || return 1
+		else
+			pgrep -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || return 1
+		fi
 	fi
 	return 0
 }
@@ -101,39 +255,55 @@ cleanup() {
 	fi
 }
 
-start_virgl_ondemand() {
-	_bin=""
-	if command -v virgl_test_server_android >/dev/null 2>&1; then
-		_bin="$(command -v virgl_test_server_android)"
-	elif command -v virgl_test_server >/dev/null 2>&1; then
-		_bin="$(command -v virgl_test_server)"
-	else
-		printf 'gpu: virgl_test_server_android not found in PATH\n' >&2
-		exit 1
+resolve_virgl_server_cmd() {
+	_rv_req="${GPU_VIRGL_BACKEND:-${DWM_VIRGL_BACKEND:-auto}}"
+	_rv_stack="${GPU_STACK_BIN:-$HOME/bin/gpu-stack}"
+	if [ -x "$_rv_stack" ]; then
+		_rv_line="$("$_rv_stack" virgl-cmd --virgl-backend "$_rv_req" 2>/dev/null || true)"
+		if [ -n "$_rv_line" ]; then
+			printf '%s\n' "$_rv_line"
+			return 0
+		fi
 	fi
 
-	_help="$("$_bin" -? 2>&1 || true)"
-	set --
-	case "${GPU_VIRGL_BACKEND:-${DWM_VIRGL_BACKEND:-auto}}" in
-		auto|native)
-			;;
+	_rv_bin=""
+	if command -v virgl_test_server_android >/dev/null 2>&1; then
+		_rv_bin="$(command -v virgl_test_server_android)"
+	elif command -v virgl_test_server >/dev/null 2>&1; then
+		_rv_bin="$(command -v virgl_test_server)"
+	else
+		return 1
+	fi
+
+	_rv_help="$("$_rv_bin" -? 2>&1 || true)"
+	_rv_args=""
+	case "$_rv_req" in
+		auto|native) ;;
 		angle-vulkan)
-			if printf '%s\n' "$_help" | grep -q -- '--angle-vulkan'; then
-				set -- --angle-vulkan
-			elif printf '%s\n' "$_help" | grep -q -- '--use-angle'; then
-				set -- --use-angle
+			if printf '%s\n' "$_rv_help" | grep -q -- '--angle-vulkan'; then
+				_rv_args="--angle-vulkan"
+			elif printf '%s\n' "$_rv_help" | grep -q -- '--use-angle'; then
+				_rv_args="--use-angle"
 			fi
 			;;
 		angle-null)
-			printf '%s\n' "$_help" | grep -q -- '--angle-null' && set -- --angle-null
+			printf '%s\n' "$_rv_help" | grep -q -- '--angle-null' && _rv_args="--angle-null"
 			;;
 		angle-gl)
-			printf '%s\n' "$_help" | grep -q -- '--angle-gl' && set -- --angle-gl
+			printf '%s\n' "$_rv_help" | grep -q -- '--angle-gl' && _rv_args="--angle-gl"
 			;;
 	esac
-	if [ -n "${GPU_VIRGL_SOCKET:-}" ] && printf '%s\n' "$_help" | grep -q -- '--socket-path'; then
-		set -- "$@" --socket-path "$GPU_VIRGL_SOCKET"
+	if [ -n "${GPU_VIRGL_SOCKET:-}" ] && printf '%s\n' "$_rv_help" | grep -q -- '--socket-path'; then
+		_rv_args="${_rv_args:+$_rv_args }--socket-path $GPU_VIRGL_SOCKET"
 	fi
+	printf '%s%s\n' "$_rv_bin" "${_rv_args:+ $_rv_args}"
+}
+
+start_virgl_ondemand() {
+	_sv_cmd="$(resolve_virgl_server_cmd)" || {
+		printf 'gpu: virgl_test_server_android not found in PATH\n' >&2
+		exit 1
+	}
 
 	rm -f "$VIRGL_SOCKET"
 	_setsid=""
@@ -141,10 +311,13 @@ start_virgl_ondemand() {
 		_setsid="setsid"
 		VIRGL_OWN_PGID=1
 	fi
+
+	# Word splitting on resolved virgl command is intentional
+	# shellcheck disable=SC2086
 	$_setsid env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u MESA_LOADER_DRIVER_OVERRIDE \
 	    -u LIBGL_KOPPER_DISABLE -u EGL_LOG_LEVEL -u MESA_NO_ERROR -u MESA_EXTENSION_OVERRIDE \
 	    -u MESA_GL_VERSION_OVERRIDE -u MESA_GLSL_VERSION_OVERRIDE -u VTEST_SOCKET_NAME \
-	    "$_bin" "$@" >/dev/null 2>&1 </dev/null &
+	    $_sv_cmd >/dev/null 2>&1 </dev/null &
 	VIRGL_PID=$!
 	trap 'cleanup; exit 130' INT
 	trap 'cleanup; exit 143' TERM HUP
@@ -168,15 +341,194 @@ start_virgl_ondemand() {
 	exit 1
 }
 
-if ! virgl_ready; then
-	start_virgl_ondemand
+# Raw chrome / google-chrome binaries ignore CHROMIUM_USER_FLAGS (unlike chromium-browser).
+# Return 0 if target binary needs CHROMIUM_USER_FLAGS appended directly to argv.
+needs_direct_chromium_argv() {
+	case "${1##*/}" in
+		chrome|google-chrome|google-chrome-*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+run_target_cmd() {
+	_rtc_bin="$1"
+	shift
+	if needs_direct_chromium_argv "$_rtc_bin" && [ -n "${CHROMIUM_USER_FLAGS:-}" ]; then
+		set -f
+		# shellcheck disable=SC2086
+		set -- "$_rtc_bin" $CHROMIUM_USER_FLAGS "$@"
+		set +f
+	else
+		set -- "$_rtc_bin" "$@"
+	fi
+
+	if [ -z "$VIRGL_PID" ]; then
+		exec "$@"
+	fi
+
+	_rc=0
+	"$@" || _rc=$?
+	exit "$_rc"
+}
+
+print_dry_run() {
+	_pdr_backend="$1"
+	_pdr_match="$2"
+	shift 2
+	printf 'BACKEND=%s\n' "$_pdr_backend"
+	printf 'MATCHED=%s\n' "$_pdr_match"
+	printf 'GALLIUM_DRIVER=%s\n' "${GALLIUM_DRIVER:-}"
+	printf 'LIBGL_ALWAYS_SOFTWARE=%s\n' "${LIBGL_ALWAYS_SOFTWARE:-}"
+	printf 'LIBGL_KOPPER_DISABLE=%s\n' "${LIBGL_KOPPER_DISABLE:-}"
+	printf 'MESA_GL_VERSION_OVERRIDE=%s\n' "${MESA_GL_VERSION_OVERRIDE:-}"
+	printf 'MESA_GLSL_VERSION_OVERRIDE=%s\n' "${MESA_GLSL_VERSION_OVERRIDE:-}"
+	printf 'MESA_EXTENSION_OVERRIDE=%s\n' "${MESA_EXTENSION_OVERRIDE:-}"
+	printf 'VK_ICD_FILENAMES=%s\n' "${VK_ICD_FILENAMES:-}"
+	printf 'VIRGL_SOCKET=%s\n' "${VIRGL_SOCKET:-}"
+	printf 'CHROMIUM_USER_FLAGS=%s\n' "${CHROMIUM_USER_FLAGS:-}"
+	printf 'COMMAND=%s\n' "$*"
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+OPT_AUTO=0
+OPT_DRY_RUN=0
+
+if [ $# -eq 0 ]; then
+	usage >&2
+	exit 1
 fi
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-h|--help)
+			usage
+			exit 0
+			;;
+		--list)
+			list_registry
+			exit 0
+			;;
+		--match)
+			[ $# -ge 2 ] || { printf 'gpu: --match requires a command name\n' >&2; exit 2; }
+			app_matches_registry "$2"
+			exit $?
+			;;
+		--auto)
+			OPT_AUTO=1
+			shift
+			;;
+		--dry-run)
+			OPT_DRY_RUN=1
+			shift
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			printf 'gpu: unknown option: %s\n' "$1" >&2
+			exit 2
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+[ $# -gt 0 ] || { printf 'gpu: missing command\n' >&2; exit 1; }
+
+TARGET_BIN="$1"
+MATCH_STATE="forced"
+if [ "$OPT_AUTO" -eq 1 ]; then
+	if app_matches_registry "$TARGET_BIN"; then
+		MATCH_STATE="matched"
+	else
+		MATCH_STATE="unmatched"
+		if [ "$OPT_DRY_RUN" -eq 1 ]; then
+			print_dry_run "passthrough" "$MATCH_STATE" "$@"
+			exit 0
+		fi
+		exec "$@"
+	fi
+fi
+
+# Non-Termux Unix (Linux / Alpine / NixOS / BSD / macOS)
+if ! is_termux_android; then
+	if [ -n "${GPU_OFFLOAD_CMD:-}" ]; then
+		if [ "$OPT_DRY_RUN" -eq 1 ]; then
+			print_dry_run "native+offload" "$MATCH_STATE" "$GPU_OFFLOAD_CMD $*"
+			exit 0
+		fi
+		# shellcheck disable=SC2086
+		exec $GPU_OFFLOAD_CMD "$@"
+	fi
+	if [ "$OPT_DRY_RUN" -eq 1 ]; then
+		print_dry_run "native" "$MATCH_STATE" "$@"
+		exit 0
+	fi
+	exec "$@"
+fi
+
+# Termux / Android path
+if command -v dots_detect_prefix >/dev/null 2>&1; then
+	SYS_PREFIX="$(dots_detect_prefix)"
+	TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
+else
+	SYS_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+	TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
+fi
+export TMPDIR
+
+case ":${XDG_DATA_DIRS:-}:" in
+	*":${SYS_PREFIX}/share:"*) ;;
+	"::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
+	*)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
+esac
+
+hydrate_session_env
+
+ACTIVE_BACKEND="${GPU_MODE:-${DWM_GPU_MODE:-${GPU_STACK_BACKEND:-auto}}}"
+case "$ACTIVE_BACKEND" in
+	swrast)
+		if [ "$OPT_DRY_RUN" -eq 1 ]; then
+			print_dry_run "swrast" "$MATCH_STATE" "$@"
+			exit 0
+		fi
+		exec "$@"
+		;;
+	turnip|zink)
+		VK_ICD="$(resolve_vk_icd || true)"
+		if [ -n "$VK_ICD" ]; then
+			export VK_ICD_FILENAMES="$VK_ICD"
+			export VK_DRIVER_FILES="$VK_ICD"
+		fi
+		compose_chromium_flags "$ACTIVE_BACKEND"
+		if [ "$OPT_DRY_RUN" -eq 1 ]; then
+			print_dry_run "$ACTIVE_BACKEND" "$MATCH_STATE" "$@"
+			exit 0
+		fi
+		run_target_cmd "$@"
+		;;
+	*)
+		ACTIVE_BACKEND="virgl"
+		;;
+esac
+
+VK_ICD="$(resolve_vk_icd || true)"
+if [ -n "$VK_ICD" ]; then
+	export VK_ICD_FILENAMES="$VK_ICD"
+	export VK_DRIVER_FILES="$VK_ICD"
+fi
+
+VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
 
 unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
 export GALLIUM_DRIVER="virpipe"
 export LIBGL_KOPPER_DISABLE="1"
 export EGL_LOG_LEVEL="${EGL_LOG_LEVEL:-fatal}"
-export MESA_NO_ERROR="1"
+export MESA_NO_ERROR="${MESA_NO_ERROR:-1}"
 export MESA_EXTENSION_OVERRIDE="${MESA_EXTENSION_OVERRIDE:--GL_EXT_multisampled_render_to_texture}"
 export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-4.1COMPAT}"
 export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-410}"
@@ -184,21 +536,15 @@ if [ -n "${GPU_VIRGL_SOCKET:-}" ]; then
 	export VTEST_SOCKET_NAME="$VIRGL_SOCKET"
 fi
 
-if [ -z "${GPU_CHROMIUM_FLAGS_OVERRIDE:-}" ]; then
-	_chr="${CHROMIUM_USER_FLAGS:---no-sandbox --ozone-platform=x11}"
-	for _flag in --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0; do
-		case " $_chr " in
-			*" $_flag "*) ;;
-			*) _chr="$_chr $_flag" ;;
-		esac
-	done
-	export CHROMIUM_USER_FLAGS="$_chr"
+compose_chromium_flags "virgl"
+
+if [ "$OPT_DRY_RUN" -eq 1 ]; then
+	print_dry_run "$ACTIVE_BACKEND" "$MATCH_STATE" "$@"
+	exit 0
 fi
 
-if [ -z "$VIRGL_PID" ]; then
-	exec "$@"
+if ! virgl_ready; then
+	start_virgl_ondemand
 fi
 
-_rc=0
-"$@" || _rc=$?
-exit "$_rc"
+run_target_cmd "$@"

@@ -55,6 +55,7 @@ DWM_SESSION_BIN="${DWM_SESSION_BIN:-$HOME_BIN/dwm-session}"
 X11_PREFS_BIN="${X11_PREFS_BIN:-$HOME_BIN/termux-x11-prefs}"
 SUCKLESS_BIN="${SUCKLESS_BIN:-$HOME_BIN/suckless}"
 DMENU_FILES_BIN="${DMENU_FILES_BIN:-$HOME_BIN/dmenu-files}"
+DMENU_RUN_BIN="${DMENU_RUN_BIN:-$HOME_BIN/dmenu_run}"
 SLSTATUS_BIN="${SLSTATUS_BIN:-$HOME/.local/bin/slstatus}"
 CLIP_BIN="${CLIP_BIN:-$HOME_BIN/clip}"
 CLIPBOARD_BIN="${CLIPBOARD_BIN:-$HOME_BIN/termux-clip}"
@@ -559,6 +560,7 @@ check_binaries_and_packages() {
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
     check_script_file "$X11_PREFS_BIN" "termux-x11-prefs" 1
     check_script_file "$SUCKLESS_BIN" "suckless" 1
+    check_script_file "$DMENU_RUN_BIN" "dmenu_run" 1
     check_script_file "$DMENU_FILES_BIN" "dmenu-files" 1
     check_script_file "$CLIP_BIN" "clip" 1
     check_script_file "$XDG_OPEN_BIN" "xdg-open wrapper" 1
@@ -870,6 +872,48 @@ check_graphics_stack() {
         else
             report_warn "gpu wrapper ($GPU_BIN) is missing one or more validated Mesa 26.3 / virpipe guards" \
                 "Check ~/bin/gpu against docs/SM-X400/GRAPHICS_STACK.md"
+        fi
+    fi
+
+    # Verify GPU app-binding registry (~/.config/gpu/apps.conf) & dmenu_run integration
+    _cg_apps_conf="$DOC_XDG_CONFIG_HOME/gpu/apps.conf"
+    if [ -r "$_cg_apps_conf" ]; then
+        if [ -x "$GPU_BIN" ] && "$GPU_BIN" --match chromium-browser >/dev/null 2>&1; then
+            report_pass "GPU app registry active ($_cg_apps_conf) — chromium-browser bound to gpu"
+        else
+            report_warn "GPU app registry ($_cg_apps_conf) does not match chromium-browser" \
+                "Add 'chromium-browser' to $_cg_apps_conf"
+        fi
+    else
+        report_warn "Missing standardized GPU app registry: $_cg_apps_conf" \
+            "Create ~/.config/gpu/apps.conf to bind GPU-accelerated apps in dmenu_run"
+    fi
+
+    _cg_dr="$(command -v dmenu_run 2>/dev/null || true)"
+    if [ "$_cg_dr" = "$DMENU_RUN_BIN" ]; then
+        report_pass "dmenu_run resolves to GPU-aware decoupled launcher: $_cg_dr"
+    else
+        report_warn "dmenu_run resolves to ${_cg_dr:-missing} instead of $DMENU_RUN_BIN" \
+            "Ensure ~/bin/dmenu_run is executable and \$HOME/bin precedes \$HOME/.local/bin in PATH"
+    fi
+
+    if [ -x "$GPU_BIN" ]; then
+        _cg_dry="$(GPU_STACK_BACKEND="$_cg_backend" "$GPU_BIN" --dry-run chromium-browser 2>/dev/null || true)"
+        _cg_dry_flags="$(printf '%s\n' "$_cg_dry" | sed -n 's/^CHROMIUM_USER_FLAGS=//p' | head -n 1)"
+        if [ "$_cg_backend" = "virgl" ]; then
+            _cg_dry_miss=""
+            for _cg_req_f in --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0 --enable-smooth-scrolling; do
+                case " $_cg_dry_flags " in
+                    *" $_cg_req_f "*) ;;
+                    *) _cg_dry_miss="${_cg_dry_miss:+$_cg_dry_miss }$_cg_req_f" ;;
+                esac
+            done
+            if [ -z "$_cg_dry_miss" ]; then
+                report_pass "gpu --dry-run chromium-browser flags verified (ANGLE GLES-EGL + MSAA=0 + GPU raster + smooth scroll)"
+            else
+                report_warn "gpu --dry-run chromium-browser missing flags: $_cg_dry_miss" \
+                    "Inspect '~/bin/gpu --dry-run chromium-browser'"
+            fi
         fi
     fi
 

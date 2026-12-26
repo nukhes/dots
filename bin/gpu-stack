@@ -569,7 +569,7 @@ resolve_stack() {
                 ACTIVE_CHROMIUM_FLAGS="$_rs_base_c"
                 ;;
             turnip|zink)
-                ACTIVE_CHROMIUM_FLAGS="$_rs_base_c --use-gl=angle --use-angle=gl --ignore-gpu-blocklist --enable-gpu-rasterization"
+                ACTIVE_CHROMIUM_FLAGS="$_rs_base_c --use-gl=angle --use-angle=gl --ignore-gpu-blocklist --enable-gpu-rasterization --enable-smooth-scrolling"
                 ;;
             native)
                 ACTIVE_CHROMIUM_FLAGS="$_rs_base_c --enable-gpu-rasterization"

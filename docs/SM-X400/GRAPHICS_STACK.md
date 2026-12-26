@@ -259,14 +259,20 @@ Para manter a stack honesta e previsível, estes são os limites estruturais **s
 
 A refatoração eliminou todos os bashismos (`[[ ]]`, `local`, `${BASH_SOURCE}`, `wait -n -p`) e separou responsabilidades em peças independentes testadas com `sh -n` e `dash -n`:
 
-### 8.1 [`~/bin/gpu-stack`](../../bin/gpu-stack) e [`~/bin/gpu`](../../bin/gpu)
-Utilitários POSIX autônomos reutilizáveis em Termux:X11, `.xinitrc` e Linux/BSD:
+### 8.1 [`~/bin/gpu-stack`](../../bin/gpu-stack), [`~/bin/gpu`](../../bin/gpu) e [`~/bin/dmenu_run`](../../bin/dmenu_run)
+Utilitários POSIX autônomos e desacoplados reutilizáveis em Termux:X11, `.xinitrc` e Linux/BSD:
 
 - `gpu-stack probe` — Inspeciona hardware, ICDs Vulkan, elegibilidade real do Zink e servidor VirGL, explicando a decisão.
 - `gpu-stack env` — Emite `unset` + `export` POSIX prontos para `eval`. No Termux com VirGL, isola a sessão base do `dwm` em software (`llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`) preservando Vulkan hardware; em Linux/BSD é no-op (`native`).
-- `gpu-stack virgl-cmd` — Resolve dinamicamente o binário e flags válidas do servidor VirGL (padrão `native`).
+- `gpu-stack virgl-cmd` — Fonte única de verdade para resolver o binário e flags válidas do servidor VirGL (padrão `native`), consumida tanto por `termux-dwm.sh` quanto por `~/bin/gpu`.
 - `gpu-stack audit` — Executa auditoria viva sobre o `DISPLAY` ativo (X11, Vulkan hardware, isolamento software da sessão base, aceleração via `gpu glxinfo`/`gpu eglinfo` e socket VirGL) com código de saída auditável (`0` = aprovado).
-- `gpu <app> [args...]` — Wrapper POSIX na Camada 1 (`~/bin/gpu`, `PATH` prioritário): no Linux/BSD faz `exec "$@"` diretamente; no Termux remove `LIBGL_ALWAYS_SOFTWARE` e `MESA_LOADER_DRIVER_OVERRIDE`, exporta `GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=4.1COMPAT`, `MESA_GLSL_VERSION_OVERRIDE=410`, guards Mesa 26.3 (`LIBGL_KOPPER_DISABLE=1`, `EGL_LOG_LEVEL=fatal`, `MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture`), `VTEST_SOCKET_NAME` (quando `GPU_VIRGL_SOCKET` está definido), flags HW do Chromium e ICD Vulkan, reutilizando o socket do `termux-dwm.sh` via `exec "$@"` (ou subindo `virgl_test_server_android` em modo `native` sob demanda com limpeza via `trap`).
+- `gpu <app> [args...]` — Wrapper POSIX + motor declarativo de política na Camada 1 (`~/bin/gpu`, `PATH` prioritário):
+  - **Agnóstico de plataforma e backend:** em Linux/BSD executa `exec "$@"` (ou delega a `GPU_OFFLOAD_CMD`, como `prime-run`, se configurado); no Termux hidrata `$XDG_RUNTIME_DIR/dwm-gpu-<N>.env` quando chamado de shells externos, respeita `turnip`/`zink`/`swrast`, e em `virgl` remove `LIBGL_ALWAYS_SOFTWARE` e `MESA_LOADER_DRIVER_OVERRIDE`, exporta `GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=4.1COMPAT`, `MESA_GLSL_VERSION_OVERRIDE=410`, guards Mesa 26.3 (`LIBGL_KOPPER_DISABLE=1`, `EGL_LOG_LEVEL=fatal`, `MESA_NO_ERROR=1` sobrescrevível, `MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture`), `VTEST_SOCKET_NAME` (quando `GPU_VIRGL_SOCKET` está definido), ICD Vulkan e flags otimizadas e deduplicadas do Chromium (`--no-sandbox --ozone-platform=x11 --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0 --enable-smooth-scrolling`, preservando `--force-device-scale-factor` e `--force-dark-mode` e respeitando `GPU_CHROMIUM_FLAGS_OVERRIDE`).
+  - **Registro padronizado de apps (suckless plain-text):** lê [`~/.config/gpu/apps.conf`](../../.config/gpu/apps.conf) (Camada 1) seguido por `~/.config/gpu/apps.local.conf` (Camada 3 untracked, com suporte a `!padrao` para opt-out). Subcomandos: `gpu --match <cmd>`, `gpu --list`, `gpu --auto <cmd> [args...]`, `gpu --dry-run <cmd> [args...]`.
+- `dmenu_run` (`~/bin/dmenu_run`, precede `~/.local/bin/dmenu_run` via `$HOME/bin` mantendo `src/suckless/dmenu/dmenu_run` upstream intocado):
+  - Encaminha todos os argumentos CLI diretamente ao `dmenu` e consulta `gpu --match <base>` sobre o comando selecionado.
+  - Comandos listados (como `chromium-browser`, `mpv`, `glxgears`, etc.) são disparados já acelerados via `~/bin/gpu` (diretamente sem fork de shell extra quando sem argumentos/metacaracteres, ou via `sh -c "exec gpu ..."` preservando aspas/argumentos); pipelines compostos e comandos fora da lista seguem o fluxo padrão do `dmenu_run`.
+- `xdg-open` (`~/bin/xdg-open`): consulta o mesmo `gpu --match` sobre o executável do `.desktop` resolvido (ex.: `chromium.desktop`, `mpv.desktop`), garantindo que URLs abertas por terminal/Neovim/Zathura/Thunar também recebam aceleração GPU.
 
 ### 8.2 [`~/bin/termux-dwm.sh`](../../.local/share/dotfiles/os/termux/bin/termux-dwm.sh)
 Supervisor POSIX (`#!/bin/sh`) da sessão completa:
@@ -299,14 +305,20 @@ termux-dwm.sh --bg
 # Ver status da sessão, VirGL, áudio e sonda da stack gráfica
 termux-dwm.sh --status
 
-# Executar qualquer aplicação com aceleração Mali-G68 (terminal, dmenu ou atalhos dwm)
+# Executar qualquer aplicação com aceleração Mali-G68 (ou abrir direto pelo dmenu via apps.conf)
 gpu chromium-browser
 gpu glxgears
 gpu mpv video.mp4
 
-# Sobrescrever perfil OpenGL ou nível de log EGL no wrapper gpu quando necessário
+# Inspecionar a lista padronizada de apps acelerados e simular o dispatch sem abrir a app
+gpu --list
+gpu --match chromium-browser && echo "bound"
+gpu --dry-run chromium-browser
+DMENU_RUN_DRY_RUN=1 DMENU_PATH_BIN=true DMENU_BIN="printf chromium-browser\n" dmenu_run
+
+# Sobrescrever perfil OpenGL, MESA_NO_ERROR ou nível de log EGL no wrapper gpu quando necessário
 MESA_GL_VERSION_OVERRIDE=4.3COMPAT MESA_GLSL_VERSION_OVERRIDE=430 gpu <app>
-EGL_LOG_LEVEL=debug gpu eglinfo -B -p x11
+MESA_NO_ERROR=0 EGL_LOG_LEVEL=debug gpu eglinfo -B -p x11
 
 # Auditar a stack gráfica viva (isolamento da sessão + gpu GLX/EGL + Vulkan + VirGL socket)
 termux-dwm.sh --audit

@@ -362,51 +362,32 @@ apply_gpu_env() {
 }
 
 start_virgl_bridge() {
-    _svb_bin=""
-    if command -v virgl_test_server_android >/dev/null 2>&1; then
-        _svb_bin="$(command -v virgl_test_server_android)"
-    elif command -v virgl_test_server >/dev/null 2>&1; then
-        _svb_bin="$(command -v virgl_test_server)"
-    else
-        log "Warning: VirGL server binary not found"
-        return 1
+    _svb_cmd=""
+    if [ -x "$GPU_STACK_BIN" ]; then
+        _svb_cmd="$("$GPU_STACK_BIN" virgl-cmd --virgl-backend "${DWM_VIRGL_BACKEND:-auto}" 2>>"$LOG_FILE" || true)"
     fi
 
-    _svb_help="$("$_svb_bin" -? 2>&1 || true)"
-    set --
-    case "${DWM_VIRGL_BACKEND:-auto}" in
-        auto|native)
-            ;;
-        angle-vulkan)
-            if printf '%s\n' "$_svb_help" | grep -q -- '--angle-vulkan'; then
-                set -- --angle-vulkan
-            elif printf '%s\n' "$_svb_help" | grep -q -- '--use-angle'; then
-                set -- --use-angle
-            fi
-            ;;
-        angle-null)
-            if printf '%s\n' "$_svb_help" | grep -q -- '--angle-null'; then
-                set -- --angle-null
-            fi
-            ;;
-        angle-gl)
-            if printf '%s\n' "$_svb_help" | grep -q -- '--angle-gl'; then
-                set -- --angle-gl
-            fi
-            ;;
-    esac
-    if [ -n "${GPU_VIRGL_SOCKET:-}" ] && printf '%s\n' "$_svb_help" | grep -q -- '--socket-path'; then
-        set -- "$@" --socket-path "$GPU_VIRGL_SOCKET"
+    if [ -z "$_svb_cmd" ]; then
+        if command -v virgl_test_server_android >/dev/null 2>&1; then
+            _svb_cmd="$(command -v virgl_test_server_android)"
+        elif command -v virgl_test_server >/dev/null 2>&1; then
+            _svb_cmd="$(command -v virgl_test_server)"
+        else
+            log "Warning: VirGL server binary not found"
+            return 1
+        fi
     fi
 
     rm -f "$VIRGL_SOCKET"
-    log "Starting VirGL bridge: $_svb_bin $* (VK_ICD=${VK_ICD_FILENAMES:-auto})"
+    log "Starting VirGL bridge: $_svb_cmd (VK_ICD=${VK_ICD_FILENAMES:-auto})"
     _svb_setsid=""
     command -v setsid >/dev/null 2>&1 && _svb_setsid="setsid"
+    # Word splitting on resolved virgl command is intentional
+    # shellcheck disable=SC2086
     $_svb_setsid env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u MESA_LOADER_DRIVER_OVERRIDE \
         -u LIBGL_KOPPER_DISABLE -u EGL_LOG_LEVEL -u MESA_NO_ERROR -u MESA_EXTENSION_OVERRIDE \
         -u MESA_GL_VERSION_OVERRIDE -u MESA_GLSL_VERSION_OVERRIDE -u VTEST_SOCKET_NAME \
-        "$_svb_bin" "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+        $_svb_cmd >>"$LOG_FILE" 2>&1 </dev/null &
     VIRGL_PID=$!
     printf '%s\n' "$VIRGL_PID" >"$VIRGL_PID_FILE"
 
@@ -593,6 +574,11 @@ stop_existing_session() {
 
     if [ "$_ses_stopped" -eq 0 ] && command -v pgrep >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
         _ses_uid="$(id -u)"
+        if pgrep -u "$_ses_uid" -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1; then
+            pkill -TERM -u "$_ses_uid" -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || :
+            sleep_short 0.2
+            pkill -KILL -u "$_ses_uid" -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || :
+        fi
         if pgrep -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || \
            pgrep -u "$_ses_uid" -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1; then
             pkill -TERM -u "$_ses_uid" -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1 || :

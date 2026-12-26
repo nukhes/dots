@@ -210,11 +210,42 @@ open_system() {
     exit 1
 }
 
+resolve_desktop_exec_bin() {
+    _rde_id="$1"
+    [ -n "$_rde_id" ] && [ "$_rde_id" != "none" ] || return 1
+    for _rde_dir in "${XDG_DATA_HOME:-$HOME/.local/share}/applications" "$SYS_PREFIX/share/applications" /usr/local/share/applications /usr/share/applications; do
+        _rde_f="$_rde_dir/$_rde_id"
+        [ -r "$_rde_f" ] || continue
+        _rde_exec="$(sed -n 's/^Exec=//p' "$_rde_f" | head -n 1)"
+        [ -n "$_rde_exec" ] || return 1
+        _rde_tok="${_rde_exec%%[ 	]*}"
+        _rde_tok="${_rde_tok#\"}"
+        _rde_tok="${_rde_tok%\"}"
+        printf '%s\n' "${_rde_tok##*/}"
+        return 0
+    done
+    return 1
+}
+
 open_x11_one() {
     _ox_target="$1"
+    _ox_gpu="$(command -v gpu 2>/dev/null || printf '%s\n' "$HOME/bin/gpu")"
 
     if command -v gio >/dev/null 2>&1; then
-        if gio open "$_ox_target" >/dev/null 2>&1; then
+        _ox_use_gpu=0
+        if [ -x "$_ox_gpu" ]; then
+            _ox_mime="$(detect_mime "$_ox_target")"
+            _ox_handler="$(resolve_handler "$_ox_mime")"
+            _ox_bin="$(resolve_desktop_exec_bin "$_ox_handler" 2>/dev/null || true)"
+            if [ -n "$_ox_bin" ] && "$_ox_gpu" --match "$_ox_bin" >/dev/null 2>&1; then
+                _ox_use_gpu=1
+            fi
+        fi
+        if [ "$_ox_use_gpu" -eq 1 ]; then
+            if "$_ox_gpu" gio open "$_ox_target" >/dev/null 2>&1; then
+                return 0
+            fi
+        elif gio open "$_ox_target" >/dev/null 2>&1; then
             return 0
         fi
     fi
@@ -225,7 +256,11 @@ open_x11_one() {
             for _ox_br in "${BROWSER:-}" chromium-browser chromium firefox; do
                 [ -n "$_ox_br" ] || continue
                 if command -v "$_ox_br" >/dev/null 2>&1; then
-                    nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
+                    if [ -x "$_ox_gpu" ] && "$_ox_gpu" --match "$_ox_br" >/dev/null 2>&1; then
+                        nohup "$_ox_gpu" "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
+                    else
+                        nohup "$_ox_br" "$_ox_target" >/dev/null 2>&1 </dev/null &
+                    fi
                     return 0
                 fi
             done

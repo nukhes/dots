@@ -40,8 +40,8 @@ Arquivos materializados diretamente por `config checkout -f` em **qualquer** Uni
 - **Biblioteca POSIX compartilhada:** [`.local/lib/sh/env.sh`](../.local/lib/sh/env.sh) — fonte única de verdade para detecção de OS (`dots_detect_os`, `dots_os_family`), `SYS_PREFIX`, `TMPDIR`, `XDG_RUNTIME_DIR` privado (`0700`), precedência de `PATH`, `mktemp`, `timeout` e `sleep` portáveis.
 - **Deployer e bootstrap:** [`bin/dots-apply`](../bin/dots-apply), [`bin/bootstrap.sh`](../bin/bootstrap.sh).
 - **Shells minimalistas:** [`.profile`](../.profile), [`.bashrc`](../.bashrc), [`.zshrc`](../.zshrc), [`.aliases`](../.aliases) (todos delegam ambiente para `env.sh`).
-- **Adapters multiplataforma:** [`bin/clip`](../bin/clip), [`bin/dwm-session`](../bin/dwm-session), [`bin/gpu-stack`](../bin/gpu-stack), [`bin/gpu`](../bin/gpu), [`bin/xdg-open`](../bin/xdg-open), [`bin/suckless`](../bin/suckless), [`bin/dmenu-files`](../bin/dmenu-files), [`bin/termux-clip`](../bin/termux-clip).
-- **Configs portáveis 1× (sem constantes de dispositivo):** [`.Xresources`](../.Xresources), [`.config/fontconfig/fonts.conf`](../.config/fontconfig/fonts.conf), [`.gitconfig`](../.gitconfig), [`.tmux.conf`](../.tmux.conf), [`.xinitrc`](../.xinitrc), [`.gtkrc-2.0`](../.gtkrc-2.0), GTK3/4, Neovim, Zathura, Thunar, XFCE, `mpv`, `mimeapps.list`, `.desktop` entries e fontes vendorizadas em `src/suckless/`.
+- **Adapters multiplataforma:** [`bin/clip`](../bin/clip), [`bin/dwm-session`](../bin/dwm-session), [`bin/gpu-stack`](../bin/gpu-stack), [`bin/gpu`](../bin/gpu), [`bin/dmenu_run`](../bin/dmenu_run), [`bin/xdg-open`](../bin/xdg-open), [`bin/suckless`](../bin/suckless), [`bin/dmenu-files`](../bin/dmenu-files), [`bin/termux-clip`](../bin/termux-clip).
+- **Configs portáveis 1× (sem constantes de dispositivo):** [`.Xresources`](../.Xresources), [`.config/gpu/apps.conf`](../.config/gpu/apps.conf), [`.config/fontconfig/fonts.conf`](../.config/fontconfig/fonts.conf), [`.gitconfig`](../.gitconfig), [`.tmux.conf`](../.tmux.conf), [`.xinitrc`](../.xinitrc), [`.gtkrc-2.0`](../.gtkrc-2.0), GTK3/4, Neovim, Zathura, Thunar, XFCE, `mpv`, `mimeapps.list`, `.desktop` entries e fontes vendorizadas em `src/suckless/`.
 
 ### Camada 2 — Platform Overlays (rastreada em `~/.local/share/dotfiles/os/<família>/`)
 Arquivos específicos de plataforma ficam **armazenados fora dos seus destinos finais** dentro de `~/.local/share/dotfiles/os/` e só são ligados em `$HOME` via symlinks quando [`~/bin/dots-apply`](../bin/dots-apply) detecta a família de SO correspondente:
@@ -61,7 +61,8 @@ Configurações privadas, credenciais ou ajustes finos de um monitor/máquina es
 | Arquivo Local (Untracked) | Consumido por | Finalidade |
 | :--- | :--- | :--- |
 | `~/.gitconfig.local` | `~/.gitconfig` (`[include]`) | `user.name`, `user.email`, chaves GPG/SSH de assinatura |
-| `~/.config/shell/local.sh` | `.profile`, `.bashrc`, `.zshrc` | Variáveis de ambiente locais, tokens, aliases privados |
+| `~/.config/shell/local.sh` | `.profile`, `.bashrc`, `.zshrc` | Variáveis de ambiente locais, tokens, aliases privados (ex.: `GPU_OFFLOAD_CMD=prime-run`) |
+| `~/.config/gpu/apps.local.conf` | `bin/gpu` (`--match`/`--auto`) | Overrides locais de apps GPU (suporta `!padrao` para opt-out) |
 | `~/.Xresources.local` | `bin/dwm-session` (`xrdb -merge`) | Override de `Xft.dpi` / `Xcursor.size` para monitores específicos |
 | `~/.xprofile` | `bin/dwm-session` | Comandos X11 específicos do host (ex.: `xrandr`) |
 | `~/.config/dwm/autostart.sh` | `bin/dwm-session` | Apps de autostart específicos da máquina |
@@ -99,7 +100,7 @@ Nenhum arquivo da Camada 1 chama utilitários proprietários de um único SO dir
 | :--- | :--- | :--- |
 | **Clipboard** | [`bin/clip`](../bin/clip) (usado por `tmux`, `nvim`, `Thunar`) | `wl-copy`/`wl-paste` (Wayland) → `termux-clip` IPC (se ativo) → `xclip`/`xsel` (X11) → `pbcopy`/`pbpaste` (macOS) → `termux-clip` (Termux) → OSC 52 + cache `0600` |
 | **Sessão X11** | [`bin/dwm-session`](../bin/dwm-session) | Chamado por `.xinitrc` (Xorg + PipeWire com detecção de daemon ativo + `udiskie`) e por `termux-dwm.sh` (Termux:X11 + PulseAudio + VirGL) |
-| **GPU Stack** | [`bin/gpu-stack`](../bin/gpu-stack) + [`bin/gpu`](../bin/gpu) | Em Linux/NixOS/BSD retorna `native` e `gpu` age como `exec "$@"` (no-op limpo, sem tocar em Mesa/NVIDIA); no Termux/Android isola `dwm` em software (`llvmpipe`) e `gpu <app>` ativa `virpipe -> VirGL (native GLES) -> Mali` sob demanda |
+| **GPU Stack & App Binding** | [`bin/gpu-stack`](../bin/gpu-stack) + [`bin/gpu`](../bin/gpu) + [`bin/dmenu_run`](../bin/dmenu_run) + [`.config/gpu/apps.conf`](../.config/gpu/apps.conf) | Em Linux/NixOS/BSD retorna `native` e `gpu` age como `exec "$@"` (ou delega a `GPU_OFFLOAD_CMD` se configurado); no Termux/Android isola `dwm` em software (`llvmpipe`) e `gpu` ativa aceleração backend-aware (`virgl` / `turnip` / `zink`), vinculando apps como `chromium-browser` e `mpv` automaticamente via `dmenu_run` e `xdg-open` |
 | **Abertura de URLs/Arquivos** | [`bin/xdg-open`](../bin/xdg-open) | Dentro de X11 ativo → GIO/XDG MIME (com múltiplos args); fora de X11 no Termux → `termux-open`; demais Unix → `xdg-open` do sistema / `open` |
 | **Build Suckless** | [`bin/suckless`](../bin/suckless) | Proba `cc`/`clang`/`gcc`, `pkg-config`, X11/Xft/Xinerama, flags BSD (`_BSD_SOURCE` vs `__BSD_VISIBLE`), `sndio` opcional no FreeBSD e `TERMINFO` gravável (NixOS → `~/.terminfo`) |
 

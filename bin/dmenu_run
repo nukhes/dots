@@ -1,0 +1,72 @@
+#!/bin/sh
+# dmenu_run: Decoupled POSIX suckless launcher with declarative GPU binding.
+#
+# Preserves full upstream dmenu_run semantics (all CLI arguments are forwarded
+# verbatim to dmenu) while automatically wrapping commands matched by
+# ~/.config/gpu/apps.conf (+ optional ~/.config/gpu/apps.local.conf) via gpu.
+#
+# Overrides (for portability & non-interactive testing):
+#   DMENU_BIN         dmenu executable (default: dmenu)
+#   DMENU_PATH_BIN    dmenu_path executable (default: dmenu_path)
+#   GPU_BIN           gpu wrapper executable (default: resolved from PATH / ~/bin/gpu)
+#   DMENU_RUN_DRY_RUN Set to 1 to print the resolved launch action without executing
+
+set -eu
+
+DMENU_BIN="${DMENU_BIN:-dmenu}"
+DMENU_PATH_BIN="${DMENU_PATH_BIN:-dmenu_path}"
+GPU_BIN="${GPU_BIN:-$(command -v gpu 2>/dev/null || printf '%s\n' "$HOME/bin/gpu")}"
+
+sh_quote() {
+	printf "'"
+	printf '%s' "$1" | sed "s/'/'\\\\''/g"
+	printf "'"
+}
+
+cmd="$("$DMENU_PATH_BIN" | "$DMENU_BIN" "$@")" || exit 0
+
+# Trim leading whitespace
+cmd="${cmd#"${cmd%%[! 	]*}"}"
+[ -n "$cmd" ] || exit 0
+
+first="${cmd%%[ 	]*}"
+base="${first##*/}"
+
+use_gpu=0
+if [ "$base" != "gpu" ] && [ -x "$GPU_BIN" ]; then
+	case "$cmd" in
+		*';'*|*'|'*|*'&&'*|*'||'*|*'<'*|*'>'*|*'`'*|*'$('*)
+			use_gpu=0
+			;;
+		*)
+			if "$GPU_BIN" --match "$base" >/dev/null 2>&1; then
+				use_gpu=1
+			fi
+			;;
+	esac
+fi
+
+if [ "$use_gpu" -eq 1 ]; then
+	case "$cmd" in
+		*[[:space:]\'\"\\\$~*]*)
+			if [ "${DMENU_RUN_DRY_RUN:-0}" = "1" ]; then
+				printf 'gpu-shell: %s\n' "$cmd"
+				exit 0
+			fi
+			sh -c "exec $(sh_quote "$GPU_BIN") $cmd" </dev/null &
+			;;
+		*)
+			if [ "${DMENU_RUN_DRY_RUN:-0}" = "1" ]; then
+				printf 'gpu-direct: %s %s\n' "$GPU_BIN" "$cmd"
+				exit 0
+			fi
+			"$GPU_BIN" "$cmd" </dev/null &
+			;;
+	esac
+else
+	if [ "${DMENU_RUN_DRY_RUN:-0}" = "1" ]; then
+		printf 'shell: %s\n' "$cmd"
+		exit 0
+	fi
+	printf '%s\n' "$cmd" | "${SHELL:-sh}" &
+fi
