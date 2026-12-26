@@ -21,7 +21,7 @@
 | Area | Files | Purpose |
 | --- | --- | --- |
 | **Shared POSIX Lib, Deployer & Doctor** | `.local/lib/sh/env.sh`, `bin/dots-apply`, `bin/dots-doctor` | OS/prefix/tmpdir detection, safe `XDG_RUNTIME_DIR` (`0700`), deterministic `PATH`, `mktemp`, portable `timeout`/fractional `sleep`, canonical path resolution, shared HiDPI scaling math, platform overlay symlink deployer, and cross-platform/cross-device health, ABI, Fontconfig, GPU & runtime auditor. |
-| **Shell & CLI** | `.profile`, `.bashrc`, `.zshrc`, `.aliases` | Minimal shells sourcing `env.sh` + optional `~/.config/shell/local.sh`; subshell-isolated `upd()` supporting `pkg`, `nixos-rebuild`, `apk`, `apt-get`, `pacman`, `dnf`, `zypper`, `xbps-install`, `pkg_add`, `brew`. |
+| **Shell & CLI** | `.profile`, `.zprofile`, `.bashrc`, `.zshrc`, `.aliases` | Minimal POSIX/bash/zsh login & interactive shells sourcing `env.sh` + optional `~/.config/shell/local.sh`; subshell-isolated `upd()` supporting `pkg`, `nixos-rebuild`, `apk`, `apt-get`, `pacman`, `dnf`, `zypper`, `xbps-install`, `pkg_add`, `brew`. |
 | **Dev Tools** | `.gitconfig`, `.tmux.conf`, `.config/nvim/init.lua`, `.gemini/config/config.json` | Git workflow including untracked `~/.gitconfig.local`; tmux (`Ctrl-a` prefix) and Neovim (`unnamedplus`, dark) wired to the platform-agnostic `clip` wrapper. |
 | **Clipboard & MIME** | `bin/clip`, `bin/termux-clip`, `bin/xdg-open`, `.config/mimeapps.list`, `.local/share/applications/*.desktop` | Agnostic clipboard dispatcher (`wl-copy` → `termux-clip` → `xclip`/`xsel` → `pbcopy` → OSC 52/cache); hardened X11/XFixes `termux-clip` (dynamic `libX11`, sender `INCR`, `flock` singleton, async `Termux:API`, ICCCM timestamps); multi-arg context-aware `xdg-open`. |
 | **Suckless Sources & Builder** | `src/suckless/{dwm,dmenu,st,slstatus,patches}/`, `bin/suckless`, `bin/dmenu_run`, `bin/dmenu-files` | Vendored upstream sources with documented patches in `src/suckless/patches/README.md`: `st` compiled natively with `BlexMono Nerd Font:size=10` (fallback `monospace:size=10`, no `~/bin/st` wrapper needed); `dwm` `MOD+p` decoupled GPU-aware `dmenu_run`, `MOD+Shift+p` `dmenu-files`, `SHCMD` via `sh`; `slstatus` 32-bit/bounds/BSD/Android/`$HOME` fixes. |
@@ -57,8 +57,10 @@ Termux / Android:
   - Standardized GPU app binding lives in `~/.config/gpu/apps.conf` (plus optional untracked `~/.config/gpu/apps.local.conf` with `!pattern` opt-out); `~/bin/dmenu_run` and `~/bin/xdg-open` query `gpu --match` so apps like `chromium-browser` and `mpv` launch hardware-accelerated automatically while upstream `src/suckless/dmenu/dmenu_run` stays unmodified.
   - On non-Android Unix (Linux/NixOS/BSD/macOS), `gpu-stack` defaults to `native` (never injects `LIBGL_ALWAYS_SOFTWARE=1`) and `~/bin/gpu` executes `exec "$@"` as a clean no-op (or delegates to `GPU_OFFLOAD_CMD` if explicitly set, e.g., `prime-run`).
 - **PulseAudio on Termux/Android**:
-  - Keep `module-sles-sink` in `os/termux/.config/pulse/default.pa` (`module-aaudio-sink` deadlocks on Android 16 / Exynos).
+  - Keep `module-sles-sink` in `os/termux/.config/pulse/default.pa` (`module-aaudio-sink` deadlocks on Android 16 / Exynos) and `autospawn = no` in `os/termux/.config/pulse/client.conf` (prevents orphaned immortal daemons; `termux-dwm.sh` manages PulseAudio lifecycle deterministically).
   - Loopback TCP (`127.0.0.1`) is disabled by default for security; uncomment only if explicitly using `PULSE_SERVER=127.0.0.1` inside `proot`.
+- **Media playback on Termux/Android**:
+  - Install `mpv-x` (not headless `mpv`) so X11 GPU contexts (`x11vk`, `x11egl`, `x11`) are compiled in.
 - **Termux:X11 preferences (`termux-x11-prefs`)**:
   - `termux-x11-preference` truncates values containing `:`, so `extra_keys_config` stays colon-free.
   - `-noreset` on `termux-x11` prevents X.Org Server Reset from wiping `Xft.dpi` in `RESOURCE_MANAGER`.
@@ -71,7 +73,8 @@ Termux / Android:
 ```sh
 ~/bin/dots-apply --force            # Deploy current OS platform overlay
 ~/bin/suckless install              # Rebuild dwm, dmenu, st, slstatus into ~/.local/bin
-~/bin/dots-doctor --skip-live       # Cross-platform health, ABI, font, GPU & use-case audit (alias: termux-doctor.sh)
+~/bin/dots-doctor --skip-live       # Cross-platform behavioral health, ABI, font, GPU & runtime audit (zero-mutation default; alias: termux-doctor.sh)
+~/bin/dots-doctor --active-probes   # Optional active probes (e.g. headless nvim/tmux runtime verification)
 ~/bin/termux-dwm.sh --status        # Session, scaling, VirGL, clipboard, audio, GPU probe
 ~/bin/termux-dwm.sh --audit         # Live X11/Vulkan/GLX/EGL/VirGL verification
 ~/bin/clip status                   # Active clipboard backend check

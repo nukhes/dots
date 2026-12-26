@@ -39,7 +39,7 @@ flowchart TD
 Arquivos materializados diretamente por `config checkout -f` em **qualquer** Unix:
 - **Biblioteca POSIX compartilhada:** [`.local/lib/sh/env.sh`](../.local/lib/sh/env.sh) — fonte única de verdade para detecção de OS (`dots_detect_os`, `dots_os_family`), `SYS_PREFIX`, `TMPDIR`, `XDG_RUNTIME_DIR` privado (`0700`), precedência de `PATH`, `mktemp`, `timeout` e `sleep` portáveis.
 - **Deployer e bootstrap:** [`bin/dots-apply`](../bin/dots-apply), [`bin/bootstrap.sh`](../bin/bootstrap.sh).
-- **Shells minimalistas:** [`.profile`](../.profile), [`.bashrc`](../.bashrc), [`.zshrc`](../.zshrc), [`.aliases`](../.aliases) (todos delegam ambiente para `env.sh`).
+- **Shells minimalistas:** [`.profile`](../.profile), [`.zprofile`](../.zprofile), [`.bashrc`](../.bashrc), [`.zshrc`](../.zshrc), [`.aliases`](../.aliases) (todos delegam ambiente para `env.sh`).
 - **Adapters multiplataforma:** [`bin/clip`](../bin/clip), [`bin/dots-doctor`](../bin/dots-doctor), [`bin/dwm-session`](../bin/dwm-session), [`bin/gpu-stack`](../bin/gpu-stack), [`bin/gpu`](../bin/gpu), [`bin/dmenu_run`](../bin/dmenu_run), [`bin/xdg-open`](../bin/xdg-open), [`bin/suckless`](../bin/suckless), [`bin/dmenu-files`](../bin/dmenu-files), [`bin/termux-clip`](../bin/termux-clip).
 - **Configs portáveis 1× (sem constantes de dispositivo):** [`.Xresources`](../.Xresources), [`.config/gpu/apps.conf`](../.config/gpu/apps.conf), [`.config/fontconfig/fonts.conf`](../.config/fontconfig/fonts.conf), [`.gitconfig`](../.gitconfig), [`.tmux.conf`](../.tmux.conf), [`.xinitrc`](../.xinitrc), [`.gtkrc-2.0`](../.gtkrc-2.0), GTK3/4, Neovim, Zathura, Thunar, XFCE, `mpv`, `mimeapps.list`, `.desktop` entries e fontes vendorizadas em `src/suckless/`.
 
@@ -83,7 +83,7 @@ Além do deploy estático de arquivos, a portabilidade depende de **desacoplamen
 2. `dots_os_family()` mapeia para a família de overlay: `termux`, `linux` (inclui `nixos`), `bsd` ou `darwin`.
 3. `dots-apply` percorre `~/.local/share/dotfiles/os/<família>/` ordenadamente e cria symlinks idempotentes em `$HOME/<caminho-relativo>`:
    - Se o destino já é um symlink apontando para a origem correta → **no-op**.
-   - Se o destino é um arquivo regular existente → avisa e preserva por padrão; substitui apenas com `--force`.
+   - Se o destino é um arquivo regular, diretório ou symlink estrangeiro (ex.: `/nix/store/*`) → avisa e preserva por padrão; com `--force`, diretórios existentes recebem backup antes de serem substituídos.
    - Suporta `--dry-run` e `--os <família>` para auditoria/simulação sem alterar `$HOME`.
 
 ### 3.2 Precedência de Recursos X11 e Escala HiDPI
