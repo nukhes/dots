@@ -40,7 +40,7 @@ Arquivos materializados diretamente por `config checkout -f` em **qualquer** Uni
 - **Biblioteca POSIX compartilhada:** [`.local/lib/sh/env.sh`](../.local/lib/sh/env.sh) — fonte única de verdade para detecção de OS (`dots_detect_os`, `dots_os_family`), `SYS_PREFIX`, `TMPDIR`, `XDG_RUNTIME_DIR` privado (`0700`), precedência de `PATH`, `mktemp`, `timeout` e `sleep` portáveis.
 - **Deployer e bootstrap:** [`bin/dots-apply`](../bin/dots-apply), [`bin/bootstrap.sh`](../bin/bootstrap.sh).
 - **Shells minimalistas:** [`.profile`](../.profile), [`.bashrc`](../.bashrc), [`.zshrc`](../.zshrc), [`.aliases`](../.aliases) (todos delegam ambiente para `env.sh`).
-- **Adapters multiplataforma:** [`bin/clip`](../bin/clip), [`bin/dwm-session`](../bin/dwm-session), [`bin/gpu-stack`](../bin/gpu-stack), [`bin/xdg-open`](../bin/xdg-open), [`bin/suckless`](../bin/suckless), [`bin/dmenu-files`](../bin/dmenu-files), [`bin/termux-clip`](../bin/termux-clip).
+- **Adapters multiplataforma:** [`bin/clip`](../bin/clip), [`bin/dwm-session`](../bin/dwm-session), [`bin/gpu-stack`](../bin/gpu-stack), [`bin/gpu`](../bin/gpu), [`bin/xdg-open`](../bin/xdg-open), [`bin/suckless`](../bin/suckless), [`bin/dmenu-files`](../bin/dmenu-files), [`bin/termux-clip`](../bin/termux-clip).
 - **Configs portáveis 1× (sem constantes de dispositivo):** [`.Xresources`](../.Xresources), [`.config/fontconfig/fonts.conf`](../.config/fontconfig/fonts.conf), [`.gitconfig`](../.gitconfig), [`.tmux.conf`](../.tmux.conf), [`.xinitrc`](../.xinitrc), [`.gtkrc-2.0`](../.gtkrc-2.0), GTK3/4, Neovim, Zathura, Thunar, XFCE, `mpv`, `mimeapps.list`, `.desktop` entries e fontes vendorizadas em `src/suckless/`.
 
 ### Camada 2 — Platform Overlays (rastreada em `~/.local/share/dotfiles/os/<família>/`)
@@ -99,7 +99,7 @@ Nenhum arquivo da Camada 1 chama utilitários proprietários de um único SO dir
 | :--- | :--- | :--- |
 | **Clipboard** | [`bin/clip`](../bin/clip) (usado por `tmux`, `nvim`, `Thunar`) | `wl-copy`/`wl-paste` (Wayland) → `termux-clip` IPC (se ativo) → `xclip`/`xsel` (X11) → `pbcopy`/`pbpaste` (macOS) → `termux-clip` (Termux) → OSC 52 + cache `0600` |
 | **Sessão X11** | [`bin/dwm-session`](../bin/dwm-session) | Chamado por `.xinitrc` (Xorg + PipeWire com detecção de daemon ativo + `udiskie`) e por `termux-dwm.sh` (Termux:X11 + PulseAudio + VirGL) |
-| **GPU Stack** | [`bin/gpu-stack`](../bin/gpu-stack) | Em Linux/NixOS/BSD retorna `native` (no-op limpo, sem tocar em Mesa/NVIDIA); no Termux/Android sonda capacidades reais (`turnip`/`zink`/`virgl`/`swrast`) |
+| **GPU Stack** | [`bin/gpu-stack`](../bin/gpu-stack) + [`bin/gpu`](../bin/gpu) | Em Linux/NixOS/BSD retorna `native` e `gpu` age como `exec "$@"` (no-op limpo, sem tocar em Mesa/NVIDIA); no Termux/Android isola `dwm` em software (`llvmpipe`) e `gpu <app>` ativa `virpipe -> VirGL (native GLES) -> Mali` sob demanda |
 | **Abertura de URLs/Arquivos** | [`bin/xdg-open`](../bin/xdg-open) | Dentro de X11 ativo → GIO/XDG MIME (com múltiplos args); fora de X11 no Termux → `termux-open`; demais Unix → `xdg-open` do sistema / `open` |
 | **Build Suckless** | [`bin/suckless`](../bin/suckless) | Proba `cc`/`clang`/`gcc`, `pkg-config`, X11/Xft/Xinerama, flags BSD (`_BSD_SOURCE` vs `__BSD_VISIBLE`), `sndio` opcional no FreeBSD e `TERMINFO` gravável (NixOS → `~/.terminfo`) |
 

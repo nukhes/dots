@@ -25,7 +25,7 @@
 | **Dev Tools** | `.gitconfig`, `.tmux.conf`, `.config/nvim/init.lua`, `.gemini/config/config.json` | Git workflow including untracked `~/.gitconfig.local`; tmux (`Ctrl-a` prefix) and Neovim (`unnamedplus`, dark) wired to the platform-agnostic `clip` wrapper. |
 | **Clipboard & MIME** | `bin/clip`, `bin/termux-clip`, `bin/xdg-open`, `.config/mimeapps.list`, `.local/share/applications/*.desktop` | Agnostic clipboard dispatcher (`wl-copy` → `termux-clip` → `xclip`/`xsel` → `pbcopy` → OSC 52/cache); hardened X11/XFixes `termux-clip` (dynamic `libX11`, sender `INCR`, `flock` singleton, async `Termux:API`, ICCCM timestamps); multi-arg context-aware `xdg-open`. |
 | **Suckless Sources & Builder** | `src/suckless/{dwm,dmenu,st,slstatus,patches}/`, `bin/suckless`, `bin/dmenu-files` | Vendored upstream sources with documented patches in `src/suckless/patches/README.md`: `st` compiled natively with `monospace:size=10` (no `~/bin/st` wrapper needed); `dwm` `MOD+Shift+p` `dmenu-files` + `SHCMD` via `sh`; `slstatus` 32-bit/bounds/BSD/Android/`$HOME` fixes. |
-| **Unified X11 Session & GPU** | `.xinitrc`, `bin/dwm-session`, `bin/gpu-stack` | Shared `dwm-session` lifecycle with deterministic teardown (zero orphaned PipeWire/udiskie/slstatus daemons); `gpu-stack` leaves Linux/NixOS/BSD drivers untouched (`native`) and runs capability-based hybrid Vulkan/Zink/VirGL selection on Termux/Android. |
+| **Unified X11 Session & GPU** | `.xinitrc`, `bin/dwm-session`, `bin/gpu-stack`, `bin/gpu` | Shared `dwm-session` lifecycle with deterministic teardown (zero orphaned PipeWire/udiskie/slstatus daemons); `gpu-stack` leaves Linux/NixOS/BSD drivers untouched (`native`) and on Termux keeps `dwm` isolated in software (`llvmpipe`) while `gpu <app>` applies on-demand `virpipe -> VirGL (native GLES) -> Mali` acceleration (no-op `exec "$@"` on Linux/BSD). |
 | **Theme & Desktop Apps** | `.Xresources`, `.config/fontconfig/fonts.conf`, `.gtkrc-2.0`, `.config/gtk-{3.0,4.0}/settings.ini`, `.config/Thunar/uca.xml`, `.config/xfce4/*`, `.config/zathura/zathurarc`, `.config/mpv/mpv.conf` | Portable dark theme (`Adwaita-dark` + `Papirus-Dark`), XDG/XFCE/Thunar setup, and font baseline without hardcoded 2×/48px tablet constants. |
 | **Platform Overlays** | `.local/share/dotfiles/os/{termux,linux,bsd}/` | Isolated OS overrides: `termux-dwm.sh` (atomic lock, subshell `umask`, FIFO-safe `logcat`), `termux-x11-prefs` (`desktop`/`touch`/`touch-direct`/`kbd`/`stylus`), `termux-doctor.sh`, `termux-steroids.sh` (Android-guarded), PulseAudio Android (`module-sles-sink`), and Termux:X11 profiles. |
 | **Bootstrap & Packages** | `bin/bootstrap.sh`, `.local/share/package-manager/{termux,alpine}` | Cross-distro package installer (`doas/sudo sh -ec`), automatic `dots-apply --force`, opt-in `--with-agy` / `--gen-ssh-key`, NixOS skip, and `suckless install`. |
@@ -40,7 +40,7 @@ Linux / Alpine / NixOS / BSD:
 Termux / Android:
   termux-dwm.sh (supervisor, atomic lock, FIFO event loop)
    ├── 1. dots_resolve_display_scaling() -> DISPLAY_SCALE, X11_DPI, GDK/QT/XCURSOR
-   ├── 2. gpu-stack env + VirGL bridge (if virgl) -> $XDG_RUNTIME_DIR/dwm-gpu-<N>.env (0600)
+   ├── 2. gpu-stack env (dwm llvmpipe isolation + Vulkan ICD) + VirGL bridge (native GLES) -> $XDG_RUNTIME_DIR/dwm-gpu-<N>.env (0600)
    ├── 3. PulseAudio health check / deadlock recovery (module-sles-sink)
    ├── 4. termux-x11 :N -br -noreset -dpi <DPI> + termux-x11-prefs apply <profile>
    └── 5. dbus-run-session -> ~/bin/dwm-session
@@ -52,9 +52,9 @@ Termux / Android:
 ## 4. Critical Platform Invariants (Do Not Break)
 
 - **GPU stack on Termux/Android (`SM-X400` / Mali-G68)**:
-  - Never install `vulkan-loader-android`; keep `vulkan-loader-generic` + `XDG_DATA_DIRS` including `$PREFIX/share`.
-  - Keep Mesa `virpipe` + `MESA_LOADER_DRIVER_OVERRIDE=kms_swrast` + `LIBGL_KOPPER_DISABLE=1` + `MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture` + Chromium `--use-angle=gles-egl --gpu-rasterization-msaa-sample-count=0` paired (prevents WebGL2 AA `0x8d56` crashes).
-  - On non-Android Unix (Linux/NixOS/BSD/macOS), `gpu-stack` defaults to `native` and never injects `LIBGL_ALWAYS_SOFTWARE=1`.
+  - Never install `vulkan-loader-android` and keep `mesa-vulkan-icd-swrast` removed; keep `vulkan-loader-generic` + `pipetto-crypto-vulkan-icd-wrapper` + `angle-android` + `virglrenderer-android` + `XDG_DATA_DIRS` including `$PREFIX/share`.
+  - Keep `dwm` and the base X11 shell isolated in software (`llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`), running `virgl_test_server_android` (`native` GLES default — `--angle-vulkan` corrupts Chromium Skia `R8`/alpha glyph atlases and UI mask icons) in the supervisor and applying hardware acceleration on demand via `~/bin/gpu <app>` (`virpipe` + `unset MESA_LOADER_DRIVER_OVERRIDE` + `LIBGL_KOPPER_DISABLE=1` + `EGL_LOG_LEVEL=fatal` + `MESA_GL_VERSION_OVERRIDE=4.1COMPAT` + `MESA_GLSL_VERSION_OVERRIDE=410` + `MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture` + Chromium `--use-angle=gles-egl --gpu-rasterization-msaa-sample-count=0`).
+  - On non-Android Unix (Linux/NixOS/BSD/macOS), `gpu-stack` defaults to `native` (never injects `LIBGL_ALWAYS_SOFTWARE=1`) and `~/bin/gpu` executes `exec "$@"` as a clean no-op.
 - **PulseAudio on Termux/Android**:
   - Keep `module-sles-sink` in `os/termux/.config/pulse/default.pa` (`module-aaudio-sink` deadlocks on Android 16 / Exynos).
   - Loopback TCP (`127.0.0.1`) is disabled by default for security; uncomment only if explicitly using `PULSE_SERVER=127.0.0.1` inside `proot`.

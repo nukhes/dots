@@ -1,6 +1,6 @@
 # Arquitetura Gráfica POSIX para Termux:X11 + dwm (Samsung SM-X400 / Mali-G68)
 
-Documentação técnica auditável das decisões arquiteturais, diagnóstico empírico, benchmarks, workarounds validados e limites reais de hardware/OS da stack gráfica implementada em [`~/bin/gpu-stack`](../bin/gpu-stack) e [`~/bin/termux-dwm.sh`](../bin/termux-dwm.sh).
+Documentação técnica auditável das decisões arquiteturais, diagnóstico empírico, benchmarks, workarounds validados e limites reais de hardware/OS da stack gráfica implementada em [`~/bin/gpu-stack`](../../bin/gpu-stack), [`~/bin/gpu`](../../bin/gpu) e [`~/bin/termux-dwm.sh`](../../.local/share/dotfiles/os/termux/bin/termux-dwm.sh).
 
 ---
 
@@ -19,7 +19,7 @@ Coletado diretamente no dispositivo (sem suposições):
 | **Dispositivos Kernel** | `/dev/mali0` (`mali_kbase`, `crw-rw-rw-`), `/dev/dri/{card0,renderD128}` (`exynos-drm`, display KMS apenas — **sem** 3D DRM) |
 | **Display** | Painel 10.9" `2112×1320` (~229 PPI, `ro.sf.lcd_density=240`) @ **89.94 Hz (~90 Hz)** (`2112×1275` sem fullscreen), `BGRA_8888`, sRGB / Wide Color |
 | **Servidor X11** | `termux-x11-nightly` (X.Org `21.1.99`) com `DRI3`, `Present`, `MIT-SHM`, `GLX`, `RENDER`, `Composite`, `DAMAGE`, `RANDR` |
-| **Stack Userspace Termux** | `mesa 26.3.3`, `vulkan-loader-generic 1.4.372`, `pipetto-crypto-vulkan-icd-wrapper 0.0.2`, `virglrenderer-android 1.3.0-3`, `chromium 158.0.8127.88`, `dwm 6.8` |
+| **Stack Userspace Termux** | `mesa 26.3.3`, `vulkan-loader-generic 1.4.372`, `pipetto-crypto-vulkan-icd-wrapper 0.0.2` (`mesa-vulkan-icd-swrast` removido), `virglrenderer-android 1.3.0-3`, `angle-android 2.1.24923-f09a19ce-2`, `chromium 159.0.8154.112`, `dwm 6.8` |
 
 ---
 
@@ -36,19 +36,19 @@ O relatório inicial em [`~/docs/about-gpu-2026-12-25T15-36-58-143Z.txt`](./init
 3. **Loader Vulkan embutido do Chromium sem `XDG_DATA_DIRS` / `VK_DRIVER_FILES`**:
    - O binário `$PREFIX/lib/chromium/libvulkan.so.1` busca ICDs em `XDG_DATA_DIRS` (padrão Linux `/usr/share/vulkan/icd.d`, ignorando `$PREFIX/share/vulkan/icd.d` quando `XDG_DATA_DIRS` e `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` não estão exportados), resultando em `Warning: vkCreateInstance: Found no drivers!`.
 4. **Pacotes obsoletos/conflitantes no manifesto de bootstrap**:
-   - [`~/.local/share/package-manager/termux`](.local/share/package-manager/termux) referenciava `virglrenderer-mesa-zink` (inexistente) e `vulkan-loader-android` (que entra em conflito com `vulkan-loader-generic` exigido pelo Mesa e não expõe WSI X11 `VK_KHR_xcb_surface`/`VK_KHR_xlib_surface`).
+   - [`~/.local/share/package-manager/termux`](../../.local/share/package-manager/termux) referenciava `virglrenderer-mesa-zink` (inexistente) e `vulkan-loader-android` (que entra em conflito com `vulkan-loader-generic` exigido pelo Mesa e não expõe WSI X11 `VK_KHR_xcb_surface`/`VK_KHR_xlib_surface`).
 
 ---
 
 ## 3. Arquitetura Escolhida: Stack Híbrida Dual-Path (Capability-Driven)
 
-Em vez de forçar um único caminho quebrado ou hardcodar "Mali-G68", a stack foi dividida em um motor POSIX desacoplado ([`~/bin/gpu-stack`](bin/gpu-stack)) que sonda capacidades reais em runtime e seleciona a melhor combinação disponível para **qualquer** dispositivo.
+Em vez de forçar um único caminho quebrado ou hardcodar "Mali-G68", a stack foi dividida em um motor POSIX desacoplado ([`~/bin/gpu-stack`](../../bin/gpu-stack)) que sonda capacidades reais em runtime e seleciona a melhor combinação disponível para **qualquer** dispositivo.
 
-No `SM-X400` (Mali-G68 r38p1), o probing automático converge para a **Arquitetura Híbrida Dual-Path**:
+No `SM-X400` (Mali-G68 r38p1), o probing automático converge para a **Arquitetura Híbrida Isolada (Dual-Path + `gpu <app>` sob demanda)**:
 
 ```text
                        +-------------------------------------------+
-                       |           Sessão X11 (dwm :0)             |
+                       |    Sessão X11 (dwm :0 — llvmpipe / SW)    |
                        |        Termux:X11 (MIT-SHM / XCB)         |
                        +---------------------+---------------------+
                                              |
@@ -56,38 +56,45 @@ No `SM-X400` (Mali-G68 r38p1), o probing automático converge para a **Arquitetu
               |                                                             |
               v                                                             v
 +--------------------------------------+     +------------------------------------------+
-|  Caminho A: Vulkan Nativo (Direto)   |     |  Caminho B: OpenGL / GLES / Chromium     |
-|  vkcube, vkmark, mpv vulkan, etc.    |     |  GLX, EGL, GLES 3.1, GTK/Qt/SDL, Chrome  |
+|  Caminho A: Vulkan Nativo (Direto)   |     |  Caminho B: Sob demanda via ~/bin/gpu    |
+|  vkcube, vkmark, mpv vulkan, etc.    |     |  gpu <app> (GLX 4.1COMPAT, EGL/GLES 3.1) |
 +------------------+-------------------+     +--------------------+---------------------+
                    |                                              |
-                   | VK_ICD_FILENAMES /                           | GALLIUM_DRIVER=virpipe
-                   | VK_DRIVER_FILES                              | MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
-                   v                                              | LIBGL_KOPPER_DISABLE=1
-+--------------------------------------+                          | MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture
-|  vulkan-loader-generic (1.4.372)     |                          v
-|  -> libvulkan_wrapper.so (WSI X11)   |     +------------------------------------------+
-+------------------+-------------------+     |  Mesa 26.3.3 (libgallium virpipe)        |
+                   | VK_ICD_FILENAMES /                           | unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
+                   | VK_DRIVER_FILES                              | GALLIUM_DRIVER=virpipe
+                   v                                              | MESA_GL_VERSION_OVERRIDE=4.1COMPAT
++--------------------------------------+                          | MESA_GLSL_VERSION_OVERRIDE=410
+|  vulkan-loader-generic (1.4.372)     |                          | LIBGL_KOPPER_DISABLE=1
+|  -> libvulkan_wrapper.so (WSI X11)   |                          | EGL_LOG_LEVEL=fatal
+|  (sem mesa-vulkan-icd-swrast)        |                          | MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture
++------------------+-------------------+                          v
+                   |                         +------------------------------------------+
+                   |                         |  Mesa 26.3.3 (libgallium virpipe)        |
                    |                         +--------------------+---------------------+
-                   | dlopen                                       | Unix Socket ($TMPDIR/.virgl_test)
+                   |                                              | Unix Socket ($TMPDIR/.virgl_test)
+                   |                                              v
+                   |                         +------------------------------------------+
+                   |                         |  virgl_test_server_android (native GLES) |
+                   |                         +--------------------+---------------------+
                    v                                              v
 +--------------------------------------+     +------------------------------------------+
-|  /system/lib64/libvulkan.so          |     |  virgl_test_server_android (native GLES) |
-|  -> /vendor/lib64/hw/vulkan.mali.so  |     |  -> /system/lib64/libEGL.so + GLESv2     |
+|  /system/lib64/libvulkan.so          |     |  /vendor/lib64/egl/libGLES_mali.so       |
+|  -> vulkan.mali.so (r38p1, Vk 1.3)   |     |  (Android GLES 3.2 direto na Mali)       |
 +------------------+-------------------+     +--------------------+---------------------+
                    |                                              |
                    +----------------------+-----------------------+
                                           |
                                           v
                    +----------------------------------------------+
-                   |   /vendor/lib64/egl/libGLES_mali.so (r38p1)  |
-                   |            -> /dev/mali0 (mali_kbase)        |
+                   |            /dev/mali0 (mali_kbase)           |
                    |         ARM Mali-G68 Hardware GPU            |
                    +----------------------------------------------+
 ```
 
-### Por que dois caminhos simultâneos?
-- **Aplicações Vulkan nativas** executam diretamente na Mali-G68 via `libvulkan_wrapper.so` (WSI XCB/Xlib), **sem** IPC de socket e atingindo **551 FPS @ 1280×720** (`vkcube`, `PRESENT_MODE_MAILBOX_KHR`).
-- **Aplicações OpenGL / GLES / Chromium** executam na Mali-G68 via `Mesa virpipe` → `virgl_test_server_android` (GLES 3.2 nativo do Android, **sem** camada ANGLE extra no host), atingindo **109 FPS @ 1280×720** e aceleração de hardware completa no Chromium (`Canvas`, `Compositing`, `Rasterization`, `OpenGL`, `WebGL 1/2`, `WebGPU`) com **0 crashes**.
+### Por que isolamento + dois caminhos simultâneos?
+- **Isolamento de apresentação (`dwm`, `st`, `dmenu`, `slstatus`):** permanecem em software (`llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`), evitando travamentos do shell gráfico caso um app 3D ou contexto GL aborte o socket VirGL.
+- **Aplicações Vulkan nativas:** executam diretamente na Mali-G68 via `libvulkan_wrapper.so` (WSI XCB/Xlib), **sem** IPC de socket e sem fallback software (`mesa-vulkan-icd-swrast` removido), atingindo **551 FPS @ 1280×720** (`vkcube`, `PRESENT_MODE_MAILBOX_KHR`).
+- **Aplicações OpenGL / GLES / Chromium sob demanda (`gpu <app>`):** executam na Mali-G68 via `Mesa virpipe` → `virgl_test_server_android` (Android GLES 3.2 nativo na Mali-G68), evitando a corrupção de atlas de glifos/ícones `R8` causada pela dupla camada ANGLE (`--angle-vulkan`) no Chromium e expondo OpenGL `4.1 (Compatibility Profile)` / GLSL `4.10` + OpenGL ES `3.1`.
 
 ---
 
@@ -118,17 +125,17 @@ Cada workaround abaixo foi isolado e comprovado empiricamente neste tablet — n
 
 ### Problema 3: Conflito Mesa 26.3 entre GLX (`kopper`/`zink`) e EGL (`swrast`) no modo `virpipe`
 - **Sintoma observado**:
-  - Com apenas `GALLIUM_DRIVER=virpipe`: `eglinfo` (EGL X11) funcionava em hardware (`virgl`), mas `glxinfo` tentava carregar Kopper/Zink primeiro e falhava (`failed to load driver: zink`).
-  - Com `MESA_LOADER_DRIVER_OVERRIDE=swrast`: `glxinfo` funcionava (`virgl`), mas `eglinfo`/`es2_info` falhava com `mesa: swrast interface not found`.
-  - Com `LIBGL_ALWAYS_SOFTWARE=1` (sem `kms_swrast`): o Mesa 26.3 redirecionava GLX para `zink Vulkan 1.4(llvmpipe)` (CPU!) mesmo com `GALLIUM_DRIVER=virpipe`.
+  - Com apenas `GALLIUM_DRIVER=virpipe` (sem `LIBGL_KOPPER_DISABLE=1`): `eglinfo` (EGL X11) funcionava em hardware (`virgl`), mas `glxinfo` tentava carregar Kopper/Zink primeiro e falhava (`failed to load driver: zink`).
+  - Com `MESA_LOADER_DRIVER_OVERRIDE=kms_swrast` (ou `swrast`): o loader X11 EGL (`dri2_x11.c`) emitia `mesa: swrast interface not found` a cada inicialização, além dos avisos benignos `MESA-EGL: warning: DRI3 error` / `failed to create dri2 screen` no Termux:X11 (que não expõe FD DRM via DRI3).
 - **Solução validada**:
   ```sh
+  unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
   export GALLIUM_DRIVER="virpipe"
-  export MESA_LOADER_DRIVER_OVERRIDE="kms_swrast"
   export LIBGL_KOPPER_DISABLE="1"
+  export EGL_LOG_LEVEL="${EGL_LOG_LEVEL:-fatal}"
   export MESA_NO_ERROR="1"
   ```
-  Esta combinação exata faz **GLX (`Accelerated: yes`), EGL 1.5 X11, GLES 3.1 (`es2_info`) e Vulkan nativo (`Wrapper(Mali-G68)`)** coexistirem simultaneamente com 100% de sucesso.
+  Esta combinação exata faz **GLX (`Accelerated: yes`), EGL 1.5 X11, GLES 3.1 (`es2_info`), Chromium e Vulkan nativo (`Wrapper(Mali-G68)`)** coexistirem simultaneamente com 100% de sucesso e **zero** avisos `MESA-EGL` / `mesa: swrast interface not found`.
 
 ### Problema 4: Crash SIGSEGV (`exit_code=11`) no Chromium 158 com `--use-angle=vulkan`
 - **Diagnóstico empírico**: Testado com e sem `--enable-features=Vulkan`, com `LD_PRELOAD=$PREFIX/lib/libvulkan.so.1`, com `WRAPPER_SAFE_CREATE_DEVICE=1`, `WRAPPER_DISABLE_PLACED=1` e `WRAPPER_EXTENSION_BLACKLIST` removendo `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_KHR_external_*_fd` e `VK_EXT_swapchain_maintenance1`.
@@ -159,17 +166,17 @@ Cada workaround abaixo foi isolado e comprovado empiricamente neste tablet — n
   - Clear `(0.25, 0.5, 0.75, 1.0)` → pixel lido `[64, 128, 191, 255]`.
   - Triângulo GLSL `(0.0, 1.0, 0.0, 1.0)` em `webgl2` com `antialias: true` → pixel lido `[0, 255, 0, 255]`, `gl.getError() === 0`, `isContextLost() === false`, **0 crashes**.
 
-### Problema 6: Seleção do backend interno do `virgl_test_server_android` (`native` vs `--angle-gl` vs `--angle-vulkan`)
-- O `termux-dwm.sh` antigo testava uma flag inexistente (`--use-angle`); a versão `1.3.0-3` aceita `--angle-gl`, `--angle-vulkan`, `--angle-null`, `--venus`, ou **nenhuma flag** (GLES nativo direto no Android `libEGL.so`/`libGLES_mali.so`).
-- Comparação empírica observada nos logs e benchmarks:
-  - **`native` (sem flag)**: Mais rápido em 1280×720 (**109.1 FPS**), elimina uma camada inteira de tradução ANGLE no servidor e gera **0 erros `texImage2D 0x0502`**.
-  - **`--angle-gl`**: Mais rápido em janela minúscula (300×300), mas mais lento em 1280×720 (**95.5 FPS**) e emite múltiplos erros `ERR: renderergl_utils.cpp:3065 texImage2D generated error 0x00000502` sob cargas do Chromium.
-  - **`--angle-vulkan`**: Limpo de erros `texImage2D`, porém mais lento (**80.3 FPS** @ 1280×720) pelo overhead extra de tradução GLES→Vulkan no ANGLE do servidor.
-- **Decisão**: `DWM_VIRGL_BACKEND=auto` escolhe `native`, mantendo `angle-vulkan` e `angle-gl` selecionáveis via variável de ambiente para outros dispositivos (ex.: GPUs com driver GLES proprietário bugado onde `--angle-vulkan` seja preferível).
+### Problema 6: Seleção do backend interno do `virgl_test_server_android` (`native` vs `--angle-vulkan` vs `--angle-gl`)
+- A versão `1.3.0-3` aceita `--angle-vulkan`, `--angle-null`, `--angle-gl`, `--venus`, ou nenhuma flag (`native`, GLES 3.2 direto na Mali-G68).
+- Comparação empírica observada visualmente (captura X11 + Chromium 159), nos logs e nos benchmarks:
+  - **`native` (padrão atual, sem flag):** comunica diretamente com `libGLES_mali.so` (GLES 3.2), entrega o maior throughput (**109.1 FPS** @ 1280×720 em `glxgears`), **0 erros `texImage2D 0x0502`** e renderização 100% íntegra de glifos, ícones UI, Canvas 2D, imagens e WebGL2 no Chromium.
+  - **`--angle-vulkan`:** embora reporte `virgl (ANGLE (ARM, Vulkan 1.3.219 (Mali-G68)))` sem erros no log, corrompe texturas de canal único (`R8`/alpha swizzle) usadas pelo Skia do Chromium: **todos os glifos de texto ficam invisíveis e ícones monocromáticos da barra viram quadrados sólidos** (enquanto gradientes RGBA e triângulos WebGL2 renderizam).
+  - **`--angle-gl`:** emite múltiplos erros `ERR: renderergl_utils.cpp:3065 texImage2D generated error 0x00000502` sob cargas do Chromium.
+- **Decisão:** `DWM_VIRGL_BACKEND=auto` sobe `virgl_test_server_android` em modo **`native`** (com `angle-vulkan`, `angle-null` e `angle-gl` ainda selecionáveis via variável de ambiente para testes ou outros SoCs).
 
-### Problema 7: Por que não forçar `MESA_GL_VERSION_OVERRIDE=4.0` no VirGL?
-- Ao testar o Chromium com `--use-angle=gl` + `MESA_GL_VERSION_OVERRIDE=4.0`, o Skia tentou compilar shaders desktop OpenGL 4.0 não suportados pelo backend GLES 3.1 do VirGL, gerando cascata de `Skia shader compilation error`.
-- Com `--use-angle=gles-egl` e **sem** `MESA_GL_VERSION_OVERRIDE`, o Chromium usa OpenGL ES 3.1 real do VirGL com **0 erros de compilação de shader**.
+### Problema 7: `MESA_GL_VERSION_OVERRIDE=4.1COMPAT` no wrapper `gpu` vs. Chromium
+- Aplicações OpenGL desktop sobre `virpipe` exigem `MESA_GL_VERSION_OVERRIDE=4.1COMPAT` e `MESA_GLSL_VERSION_OVERRIDE=410` (padrão da cadeia `virgl-angle`) para habilitar perfis modernos de OpenGL 4.1 Compatibility.
+- No Chromium com `--use-angle=gl`, forçar desktop GL causava erros de shader no Skia; mantendo **`--use-angle=gles-egl`** (injetado pelo `~/bin/gpu`), o Chromium utiliza OpenGL ES 3.1 (que não sofre interferência de `MESA_GL_VERSION_OVERRIDE`) com **0 erros de shader**. Ambas as variáveis permanecem sobrescrevíveis no ambiente ao invocar `gpu`.
 
 ---
 
@@ -188,19 +195,19 @@ No Samsung Galaxy Tab S10 Lite (`SM-X400`, painel 10.9" `2112×1320`, **~229 PPI
    - **Correção**: `termux-x11` agora sobe com **`-br -noreset -dpi "$X11_DPI"`** (`192` DPI em `2×`), preservando `xrdb` intacto e reportando `192×193 dots per inch` nativamente via `xdpyinfo` (barra do `dwm` sobe de ~18 px para **34 px** nítidos).
 4. **`st` (suckless terminal) ignorava `Xft.dpi` por usar `pixelsize=12`**:
    - O binário empacotado `/usr/bin/st` compila `Liberation Mono:pixelsize=12` (12 pixels físicos fixos = célula de `7.0×15.2 px` em 229 PPI).
-   - **Correção**: Wrapper POSIX [`~/bin/st`](bin/st) (prioritário no `PATH`) injeta `-f "${DWM_ST_FONT:-monospace:size=10:antialias=true:autohint=false}"` quando o usuário não passa `-f`. Usando `size` em pontos (`pt`), o `st` obedece ao `Xft.dpi` (`192 DPI` → célula nítida de **`16.1×32.2 px`**, harmonizada 1:1 com `dwm` e `dmenu`).
+   - **Correção**: Compilação nativa via [`~/bin/suckless`](../../bin/suckless) em `~/.local/bin/st` (com `monospace:size=10:antialias=true:autohint=false` em `config.def.h`, dispensando wrapper `~/bin/st`). Usando `size` em pontos (`pt`), o `st` obedece ao `Xft.dpi` (`192 DPI` → célula nítida de **`16.1×32.2 px`**, harmonizada 1:1 com `dwm` e `dmenu`).
 5. **Prevenção de dupla escala em GTK3 / Qt e nitidez de fontes**:
    - **GTK3 (Zathura, etc.)**: Testado empiricamente em `libgtk-3.so`: com `Xft.dpi=192` e `GDK_SCALE=2`, o GTK3 escala widgets em `2×` e o texto em `GDK_SCALE × GDK_DPI_SCALE × (Xft.dpi / 96)`. Sem compensação, o texto ficaria **4×** (`screen_dpi=192.0` sobre buffer `2×`). Com **`GDK_SCALE=2` + `GDK_DPI_SCALE=0.5`** (`1 / GDK_SCALE`), `screen_dpi` converge para `96.0` sobre buffer `2×`, resultando em **exatamente `2.0×` nítido** em widgets, ícones, texto e renderização PDF MuPDF (e funciona também para escalas fracionárias como `1.5×` ou `1.75×`).
    - **Qt5/Qt6**: `QT_ENABLE_HIGHDPI_SCALING=1`, `QT_AUTO_SCREEN_SCALE_FACTOR=0`, `QT_SCALE_FACTOR=<escala>` e `QT_FONT_DPI=96` (mesma proteção contra dupla escala).
    - **Chromium**: `termux-dwm.sh` anexa automaticamente `--force-device-scale-factor=<escala>` em `CHROMIUM_USER_FLAGS` (quando não definido manualmente), renderizando UI e páginas em HiDPI nativo `2×` sem perda de aceleração GPU.
-   - **Fontes e cursor**: `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`, `XCURSOR_SIZE=48` (`24 × escala`), [`~/.Xresources`](.Xresources), [`~/.config/fontconfig/fonts.conf`](.config/fontconfig/fonts.conf) e [`~/.config/gtk-3.0/settings.ini`](.config/gtk-3.0/settings.ini) padronizados com `antialias=1`, `hintstyle=hintslight`, `autohint=0` e `rgba=none` (evita franjas coloridas de subpixel RGB em telas de tablet rotacionáveis).
+   - **Fontes e cursor**: `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`, `XCURSOR_SIZE=48` (`24 × escala`), [`~/.Xresources`](../../.Xresources), [`~/.config/fontconfig/fonts.conf`](../../.config/fontconfig/fonts.conf) e [`~/.config/gtk-3.0/settings.ini`](../../.config/gtk-3.0/settings.ini) padronizados com `antialias=1`, `hintstyle=hintslight`, `autohint=0` e `rgba=none` (evita franjas coloridas de subpixel RGB em telas de tablet rotacionáveis).
 
 | Camada / App | Antes (96 DPI efetivo / não-fullscreen) | Depois (`native` 2112×1320 + HiDPI `2×` / `192 DPI`) |
 | --- | --- | --- |
 | **Termux:X11** | `fullscreen=false` (`2112×1275`, barras Android visíveis), `96 DPI`, sem `-noreset` | `fullscreen=true`, `hideCutout=true`, `displayResolutionMode=native`, `-noreset -dpi 192` |
 | **`xrdb` / `Xft.dpi`** | Apagado pelo reset do X.Org antes do `dwm` | Persistente (`Xft.dpi: 192`, `Xcursor.size: 48`, `Xft.rgba: none`) |
 | **`dwm` / `dmenu`** | Barra ~18 px (96 DPI efetivo) | Barra **34 px** nítida (`monospace:size=10` @ 192 DPI) |
-| **`st` (terminal)** | `pixelsize=12` fixo (`7.0×15.2 px`/célula) | [`~/bin/st`](bin/st) com `monospace:size=10` (`16.1×32.2 px`/célula @ 192 DPI) |
+| **`st` (terminal)** | `pixelsize=12` fixo (`7.0×15.2 px`/célula) | `~/.local/bin/st` compilado com `monospace:size=10` (`16.1×32.2 px`/célula @ 192 DPI) |
 | **Chromium** | Sem `--force-device-scale-factor` | `--force-device-scale-factor=2` (HiDPI nativo + VirGL HW) |
 | **GTK3 (Zathura) / Qt** | Sem escala HiDPI (`1×`) | `GDK_SCALE=2`, `GDK_DPI_SCALE=0.5`, `QT_SCALE_FACTOR=2`, `QT_FONT_DPI=96` |
 
@@ -213,12 +220,12 @@ No Samsung Galaxy Tab S10 Lite (`SM-X400`, painel 10.9" `2112×1320`, **~229 PPI
 | Backend / Caminho | 300×300 (`glxgears`) | 1280×720 (`glxgears` / `vkcube`) | Multi-cliente (2× `glxgears` simultâneos) | Notas |
 | --- | ---: | ---: | --- | --- |
 | **Vulkan Nativo (`Wrapper(Mali-G68)`)** | ~85.9 FPS (FIFO / VSync 90 Hz) | **551.5 FPS** (`vkcube` MAILBOX, 300 frames em 544 ms) | Direto por processo | Zero IPC, menor latência |
-| **VirGL `native` (Mali-G68 GLES 3.2)** | 251.4 FPS | **109.1 FPS** | Suportado | Melhor equilíbrio GLX/EGL/Chromium; zero `0x0502` |
+| **VirGL `native` (Mali-G68 GLES 3.2)** | 251.4 FPS | **109.1 FPS** | Suportado | Melhor equilíbrio GLX/EGL/Chromium; zero `0x0502`, glifos/ícones 100% íntegros |
 | **VirGL `--angle-gl`** | 323.3 FPS | 95.5 FPS | 307.1 + 307.7 FPS | Emite erros `texImage2D 0x0502` no Chromium |
-| **VirGL `--angle-vulkan`** | 188.5 FPS | 80.3 FPS | Suportado | Boa alternativa se GLES nativo falhar em outro SoC |
+| **VirGL `--angle-vulkan`** | 188.5 FPS | 80.3 FPS | Suportado | Corrompe atlas de glifos/ícones `R8` no Chromium; uso apenas como override manual |
 | **`llvmpipe` (CPU software baseline)** | 277.1 FPS | 71.4 FPS | Satura 8 cores CPU | Consumo alto de CPU/bateria; Chromium entra em blocklist |
 
-### 6.2 Chromium 158 (`chrome://gpu`) — Antes vs. Depois
+### 6.2 Chromium 158/159 (`chrome://gpu`) — Antes vs. Depois
 
 | Recurso | Antes (`llvmpipe`) | Depois (`Hybrid Vulkan + VirGL native`) |
 | --- | --- | --- |
@@ -252,26 +259,27 @@ Para manter a stack honesta e previsível, estes são os limites estruturais **s
 
 A refatoração eliminou todos os bashismos (`[[ ]]`, `local`, `${BASH_SOURCE}`, `wait -n -p`) e separou responsabilidades em peças independentes testadas com `sh -n` e `dash -n`:
 
-### 8.1 [`~/bin/gpu-stack`](bin/gpu-stack)
-Utilitário POSIX autônomo (padrão `ssh-agent` / `dbus-launch --sh-syntax`) reutilizável por `termux-dwm.sh`, `.xinitrc`, containers `proot` ou sessões Linux desktop:
+### 8.1 [`~/bin/gpu-stack`](../../bin/gpu-stack) e [`~/bin/gpu`](../../bin/gpu)
+Utilitários POSIX autônomos reutilizáveis em Termux:X11, `.xinitrc` e Linux/BSD:
 
 - `gpu-stack probe` — Inspeciona hardware, ICDs Vulkan, elegibilidade real do Zink e servidor VirGL, explicando a decisão.
-- `gpu-stack env` — Emite `unset` + `export` POSIX prontos para `eval`, garantindo ambiente limpo sem herança suja de variáveis antigas.
-- `gpu-stack virgl-cmd` — Resolve dinamicamente o binário e flags válidas do servidor VirGL.
-- `gpu-stack audit` — Executa auditoria viva sobre o `DISPLAY` ativo (X11, Vulkan hardware, GLX `Accelerated: yes`, EGL/GLES X11 e socket VirGL) com código de saída auditável (`0` = aprovado).
+- `gpu-stack env` — Emite `unset` + `export` POSIX prontos para `eval`. No Termux com VirGL, isola a sessão base do `dwm` em software (`llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`) preservando Vulkan hardware; em Linux/BSD é no-op (`native`).
+- `gpu-stack virgl-cmd` — Resolve dinamicamente o binário e flags válidas do servidor VirGL (padrão `native`).
+- `gpu-stack audit` — Executa auditoria viva sobre o `DISPLAY` ativo (X11, Vulkan hardware, isolamento software da sessão base, aceleração via `gpu glxinfo`/`gpu eglinfo` e socket VirGL) com código de saída auditável (`0` = aprovado).
+- `gpu <app> [args...]` — Wrapper POSIX na Camada 1 (`~/bin/gpu`, `PATH` prioritário): no Linux/BSD faz `exec "$@"` diretamente; no Termux remove `LIBGL_ALWAYS_SOFTWARE` e `MESA_LOADER_DRIVER_OVERRIDE`, exporta `GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=4.1COMPAT`, `MESA_GLSL_VERSION_OVERRIDE=410`, guards Mesa 26.3 (`LIBGL_KOPPER_DISABLE=1`, `EGL_LOG_LEVEL=fatal`, `MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture`), `VTEST_SOCKET_NAME` (quando `GPU_VIRGL_SOCKET` está definido), flags HW do Chromium e ICD Vulkan, reutilizando o socket do `termux-dwm.sh` via `exec "$@"` (ou subindo `virgl_test_server_android` em modo `native` sob demanda com limpeza via `trap`).
 
-### 8.2 [`~/bin/termux-dwm.sh`](bin/termux-dwm.sh) e [`~/bin/st`](bin/st)
+### 8.2 [`~/bin/termux-dwm.sh`](../../.local/share/dotfiles/os/termux/bin/termux-dwm.sh)
 Supervisor POSIX (`#!/bin/sh`) da sessão completa:
 - **Supervisão sem polling (POSIX FIFO)**: Utiliza um named pipe (`$XDG_RUNTIME_DIR/dwm-events-<N>.fifo`) aberto em FD 3 para aguardar bloqueado no kernel a saída do `Termux:X11` ou da sessão `dwm` — zero uso de CPU em idle e zero dependência de `bash 5.1+`.
 - **Snapshot auditável de runtime**: Grava `$XDG_RUNTIME_DIR/dwm-gpu-<N>.env` (`0600`), permitindo que qualquer shell externo (SSH, outra aba do Termux) faça `. "$XDG_RUNTIME_DIR/dwm-gpu-0.env"` ou rode `termux-dwm.sh --audit`.
-- **Fallback automático em falha de boot**: Se o daemon VirGL falhar ao subir ou não criar o socket dentro do timeout, o supervisor degrada automaticamente para `swrast` e registra o motivo em [`~/.local/state/dwm/session.log`](.local/state/dwm/session.log).
+- **Fallback automático em falha de boot**: Se o daemon VirGL falhar ao subir ou não criar o socket dentro do timeout, o supervisor degrada automaticamente para `swrast` e registra o motivo em `~/.local/state/dwm/session.log`.
 - **Teardown determinístico**: Encerra na ordem correta: sessão `dwm` (process group inteiro via `setsid`) → ponte VirGL → `Termux:X11` (broadcast `ACTION_STOP` + processo) → PulseAudio (se iniciado pelo supervisor) → sockets, PIDs, FIFO e snapshot.
 
 ### 8.3 Matriz de Comportamento em Outros Dispositivos / Setups
 
 | Dispositivo / Ambiente | Detecção Automática (`gpu-stack` em `mode=auto`) | Stack Resultante |
 | --- | --- | --- |
-| **Samsung SM-X400 / Exynos Mali-G68 (este tablet)** | `wrapper_icd` OK (Vulkan 1.3), Zink inelegível (sem `robustness2`/`EDS`), `virgl_test_server_android` presente | **Híbrido**: Vulkan direto (`Wrapper(Mali-G68)`) + VirGL `native` (GLX/EGL/Chromium) |
+| **Samsung SM-X400 / Exynos Mali-G68 (este tablet)** | `wrapper_icd` OK (Vulkan 1.3), Zink inelegível (sem `robustness2`/`EDS`), `virgl_test_server_android` presente | **Híbrido isolado**: `dwm` em `llvmpipe` + Vulkan direto (`Wrapper(Mali-G68)`) + `gpu <app>` via VirGL `native` |
 | **Android Qualcomm Adreno + Turnip** | `freedreno_icd` OK com `robustness2` + `EDS` | **`turnip` / Zink** (OpenGL 4.6 + Vulkan nativo, sem VirGL, `TU_DEBUG=noconform`) |
 | **Android Mali recente / Xclipse / PanVK com `robustness2` + `EDS`** | ICD Vulkan passa na checagem de capacidades / `glxinfo` vivo | **`zink`** (OpenGL 4.6 + Vulkan nativo, sem VirGL) |
 | **Android sem Vulkan wrapper (apenas VirGL)** | Sem ICD hardware válido, `virgl_test_server_android` presente | **`virgl`** (OpenGL/GLES em hardware) |
@@ -291,7 +299,16 @@ termux-dwm.sh --bg
 # Ver status da sessão, VirGL, áudio e sonda da stack gráfica
 termux-dwm.sh --status
 
-# Auditar a stack gráfica viva (Vulkan + GLX + EGL/GLES + VirGL socket)
+# Executar qualquer aplicação com aceleração Mali-G68 (terminal, dmenu ou atalhos dwm)
+gpu chromium-browser
+gpu glxgears
+gpu mpv video.mp4
+
+# Sobrescrever perfil OpenGL ou nível de log EGL no wrapper gpu quando necessário
+MESA_GL_VERSION_OVERRIDE=4.3COMPAT MESA_GLSL_VERSION_OVERRIDE=430 gpu <app>
+EGL_LOG_LEVEL=debug gpu eglinfo -B -p x11
+
+# Auditar a stack gráfica viva (isolamento da sessão + gpu GLX/EGL + Vulkan + VirGL socket)
 termux-dwm.sh --audit
 
 # Encerrar tudo de forma limpa
@@ -309,13 +326,13 @@ DWM_SCALE=1.75 termux-dwm.sh --bg      # 168 DPI (mais espaço útil, ainda nít
 DWM_SCALE=1.5 termux-dwm.sh --bg       # 144 DPI
 DWM_DPI=216 termux-dwm.sh --bg         # Override explícito por DPI (2.25x)
 
-# Ajustar fonte padrão do terminal st (pontos escalam com Xft.dpi)
-DWM_ST_FONT="monospace:size=9:antialias=true:autohint=false" termux-dwm.sh --bg
+# Usar socket VirGL dedicado em paralelo à sessão ativa
+GPU_VIRGL_SOCKET="$TMPDIR/.virgl_custom" gpu <app>
 
 # Desabilitar fullscreen imersivo temporariamente se precisar das barras Android
 DWM_FULLSCREEN=false termux-dwm.sh --bg
 
-# Forçar backend VirGL específico (ex.: testar ANGLE-Vulkan)
+# Forçar backend VirGL específico (padrão auto -> native; alternativas: angle-vulkan, angle-null, angle-gl)
 DWM_VIRGL_BACKEND=angle-vulkan termux-dwm.sh --bg
 
 # Forçar fallback software para isolar bugs de driver
@@ -332,7 +349,7 @@ CHROMIUM_USER_FLAGS="--no-sandbox --ozone-platform=x11 ..." termux-dwm.sh --bg
 ```
 
 ### Integração Opcional com `.xinitrc` (Linux Tradicional / Proot)
-Em sistemas Linux tradicionais usando [`~/.xinitrc`](.xinitrc), basta adicionar antes do `exec dwm`:
+Em sistemas Linux tradicionais usando [`~/.xinitrc`](../../.xinitrc), basta adicionar antes do `exec dwm`:
 ```sh
 if [ -x "$HOME/bin/gpu-stack" ]; then
     eval "$("$HOME/bin/gpu-stack" env)"
