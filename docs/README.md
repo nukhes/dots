@@ -46,7 +46,7 @@ config push
 - **Bare Git layout**: Git dir is `~/.cfg`, work-tree is `$HOME`, `status.showUntrackedFiles = no`, default branch `main`.
   - **Always** run Git commands against dotfiles via `git --git-dir="$HOME/.cfg" --work-tree="$HOME" ...` (or the `config` alias).
   - Never commit compiled `.o`/binaries under `~/src/suckless/` or host-local overrides (`~/.gitconfig.local`, `~/.config/shell/local.sh`, `~/.Xresources.local`).
-- **Three configuration layers**:
+- **Three configuration layers** (see [`docs/DOTFILES.md`](DOTFILES.md) for the full selective management strategy, resolution matrix, and operational runbook):
   1. **Common OS-agnostic layer** (directly in `$HOME`): works out of the box on Linux desktop, Alpine/musl, NixOS, FreeBSD/OpenBSD/NetBSD, macOS, and Termux with zero Android-only files or hardcoded 2×/48px tablet constants.
   2. **Platform overlays** (`~/.local/share/dotfiles/os/{termux,linux,bsd}/`): deployed selectively via `~/bin/dots-apply` (and `~/bin/bootstrap.sh`) as symlinks into `$HOME`:
      - `os/termux/`: Termux:X11 input profiles, PulseAudio Android (`module-sles-sink`, loopback TCP disabled by default), `.termux/termux.properties`, `.termux/boot/start-sshd`, tablet fontconfig/Xresources (`rgba=none`), and `termux-{dwm,doctor,steroids}.sh` + `termux-x11-prefs`.
@@ -70,7 +70,7 @@ config push
 | **Theme & Desktop Apps** | `.Xresources`, `.config/fontconfig/fonts.conf`, `.gtkrc-2.0`, `.config/gtk-{3.0,4.0}/settings.ini`, `.config/Thunar/uca.xml`, `.config/xfce4/*`, `.config/zathura/zathurarc`, `.config/mpv/mpv.conf` | Portable dark theme (`Adwaita-dark` + `Papirus-Dark`), XDG/XFCE/Thunar setup, and font baseline without hardcoded 2×/48px tablet constants. |
 | **Platform Overlays** | `.local/share/dotfiles/os/{termux,linux,bsd}/` | Isolated OS overrides: `termux-dwm.sh` (atomic lock, subshell `umask`, FIFO-safe `logcat`), `termux-x11-prefs` (`desktop`/`touch`/`touch-direct`/`kbd`/`stylus`), `termux-doctor.sh`, `termux-steroids.sh` (Android-guarded), PulseAudio Android (`module-sles-sink`), and Termux:X11 profiles. |
 | **Bootstrap & Packages** | `bin/bootstrap.sh`, `.local/share/package-manager/{termux,alpine}` | Cross-distro package installer (`doas/sudo sh -ec`), automatic `dots-apply --force`, opt-in `--with-agy` / `--gen-ssh-key`, NixOS skip, and `suckless install`. |
-| **Hardware Docs** | `docs/SM-X400/GRAPHICS_STACK.md` | Empirical GPU stack diagnostics, workarounds, and benchmarks for Samsung Galaxy Tab S10 Lite (`SM-X400`). |
+| **Documentation** | `docs/README.md`, `docs/DOTFILES.md`, `docs/SM-X400/GRAPHICS_STACK.md` | Architecture overview, [selective dotfiles strategy & runbook](DOTFILES.md), and [SM-X400 GPU stack diagnostics & benchmarks](SM-X400/GRAPHICS_STACK.md). |
 
 ### 3. Desktop Session Architecture (`dwm-session`, `.xinitrc` & `termux-dwm.sh`)
 
@@ -104,7 +104,7 @@ Termux / Android:
   - `-noreset` on `termux-x11` prevents X.Org Server Reset from wiping `Xft.dpi` in `RESOURCE_MANAGER`.
 - **Suckless builds (`~/bin/suckless`)**:
   - `config.def.h` is the tracked source of truth; `suckless` automatically syncs `config.def.h` → `config.h` when newer.
-  - All local C customizations are cataloged in [`src/suckless/patches/README.md`](src/suckless/patches/README.md).
+  - All local C customizations are cataloged in [`src/suckless/patches/README.md`](../src/suckless/patches/README.md).
 
 ### 5. Verification Workflow
 
