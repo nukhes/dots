@@ -28,6 +28,15 @@ EOF
 #   ~/bin/bootstrap.sh --with-agy      # Opt-in Antigravity CLI install (glibc Linux/Termux)
 ```
 
+## Termux / Android
+
+For Android devices, install the official Termux app suite directly from GitHub (using matching release signatures):
+
+- [Termux](https://github.com/termux/termux-app) — terminal emulator and base Linux environment
+- [Termux:X11](https://github.com/termux/termux-x11) — X11 display server for the `dwm` session (`~/bin/termux-dwm.sh`)
+- [Termux:API](https://github.com/termux/termux-api) — Android integration (clipboard bridge via `~/bin/termux-clip`)
+- [Termux:Boot](https://github.com/termux/termux-boot) — runs `~/.termux/boot/` scripts on device startup (e.g., `start-sshd`)
+
 ## Usage
 
 ```sh
