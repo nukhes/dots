@@ -4,6 +4,7 @@ pkg install <PACKAGES> -y
 # Suckless build dependencies (dwm, dmenu, st, slstatus built via ~/bin/suckless)
 clang
 make
+binutils
 pkg-config
 libx11
 libxft
@@ -16,6 +17,7 @@ ncurses-utils
 termux-x11-nightly
 xorg-xrdb
 xorg-xdpyinfo
+xorg-xsetroot
 dbus
 pulseaudio
 gnome-keyring
@@ -65,7 +67,7 @@ zip
 unrar
 libarchive
 ristretto
-mpv
+mpv-x
 # Global dark theme & vector icons
 gnome-themes-extra
 papirus-icon-theme

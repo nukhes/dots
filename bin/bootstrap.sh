@@ -96,9 +96,17 @@ elif [ -f "$PKG_FILE" ]; then
 		UPDATE_CMD="$(printf '%s' "$UPDATE_CMD" | tr -d '\r')"
 		UPGRADE_CMD="$(printf '%s' "$UPGRADE_CMD" | tr -d '\r')"
 		INSTALL_CMD="$(printf '%s' "$INSTALL_CMD" | tr -d '\r')"
-		while read -r pkg || [ -n "$pkg" ]; do
+		while IFS= read -r pkg || [ -n "$pkg" ]; do
 			pkg="$(printf '%s' "$pkg" | tr -d '\r')"
-			case "$pkg" in ""|\#*) continue ;; esac
+			pkg="${pkg%%#*}"
+			pkg="${pkg#"${pkg%%[! 	]*}"}"
+			pkg="${pkg%"${pkg##*[! 	]}"}"
+			[ -n "$pkg" ] || continue
+			case "$pkg" in
+				*[!A-Za-z0-9.+:@/_-]*)
+					die "unsafe package token in $PKG_FILE: '$pkg'"
+					;;
+			esac
 			PKGS="${PKGS:+$PKGS }$pkg"
 		done
 	} < "$PKG_FILE"
@@ -124,25 +132,47 @@ if [ -x "$HOME/bin/dots-apply" ]; then
 	"$HOME/bin/dots-apply" --force
 fi
 
-# Ensure common & deployed executable scripts have +x
+# Ensure common non-symlink scripts in ~/bin and boot scripts have owner +x
 for _f in "$HOME/bin"/*; do
-	[ -f "$_f" ] || continue
-	chmod +x "$_f"
+	[ -f "$_f" ] && [ ! -L "$_f" ] || continue
+	chmod u+x "$_f"
 done
+[ -f "$HOME/.termux/boot/start-sshd" ] && chmod u+x "$HOME/.termux/boot/start-sshd" 2>/dev/null || :
 
 # Opt-in Antigravity CLI install (only on supported glibc Linux / Termux)
 if [ "$OPT_WITH_AGY" = "1" ] && ! command -v agy >/dev/null 2>&1; then
+	_is_musl=0
+	if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+		_is_musl=1
+	fi
 	case "$DISTRO" in
 		alpine|nixos|*bsd*|darwin)
 			warn "skipping antigravity CLI install (unsupported platform: $DISTRO)"
 			;;
 		*)
-			if command -v curl >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then
+			if [ "$_is_musl" -eq 1 ]; then
+				warn "skipping antigravity CLI install (musl libc detected)"
+			elif command -v curl >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then
 				log "antigravity (opt-in)"
-				AGY_SH="$(curl -fsSL https://antigravity.google/cli/install.sh)"
-				printf '%s\n' "$AGY_SH" \
-					| sed 's/"[$]BINARY_PATH" install/"$BINARY_PATH" install --skip-path/g' \
-					| bash
+				_agy_dir="$(dots_mktemp_dir "bootstrap-agy" 2>/dev/null || mktemp -d)"
+				_agy_raw="$_agy_dir/install.sh"
+				_agy_patched="$_agy_dir/install-patched.sh"
+				if curl --proto '=https' --tlsv1.2 -fsSL https://antigravity.google/cli/install.sh -o "$_agy_raw"; then
+					if [ -n "${AGY_INSTALL_SHA256:-}" ] && command -v sha256sum >/dev/null 2>&1; then
+						printf '%s  %s\n' "$AGY_INSTALL_SHA256" "$_agy_raw" | sha256sum -c - || {
+							rm -rf "$_agy_dir"
+							die "antigravity installer SHA-256 verification failed"
+						}
+					fi
+					sed 's/"[$]BINARY_PATH" install/"$BINARY_PATH" install --skip-path/g' "$_agy_raw" >"$_agy_patched"
+					if cmp -s "$_agy_raw" "$_agy_patched"; then
+						warn "antigravity installer pattern changed; running unmodified script may alter shell rc files"
+					fi
+					bash "$_agy_patched"
+				else
+					warn "failed to download antigravity CLI installer"
+				fi
+				rm -rf "$_agy_dir"
 			else
 				warn "skipping antigravity CLI install (requires curl and bash)"
 			fi
@@ -159,8 +189,12 @@ if [ "$OPT_GEN_SSH" = "1" ] && [ ! -f "$SSH_KEY" ] && command -v ssh-keygen >/de
 fi
 
 if [ -x "$HOME/bin/suckless" ] && [ -d "$HOME/src/suckless" ]; then
-	log "suckless (dwm, dmenu, st, slstatus)"
-	"$HOME/bin/suckless" install
+	if "$HOME/bin/suckless" probe 2>/dev/null | grep -q 'Core X11/Xft:[[:space:]]*OK'; then
+		log "suckless (dwm, dmenu, st, slstatus)"
+		"$HOME/bin/suckless" install
+	else
+		warn "skipping suckless build (X11/Xft headers not available in current environment)"
+	fi
 fi
 
 log "done"

@@ -2,7 +2,43 @@
 # Termux:Boot autostart for sshd (Termux/Android overlay)
 set -eu
 
-command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+if command -v dots_init_env >/dev/null 2>&1; then
+	dots_init_env
+else
+	export PATH="$HOME/bin:$HOME/.local/bin:${PREFIX:-/data/data/com.termux/files/usr}/bin:$PATH"
+fi
+
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/termux-boot.log"
+
+log() {
+	printf '[%s] start-sshd: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"$LOG_FILE"
+}
+
+# Do not abort if Android 12-16 restricts background service start for wake-lock
+if command -v termux-wake-lock >/dev/null 2>&1; then
+	termux-wake-lock >/dev/null 2>&1 || log "warning: termux-wake-lock failed"
+fi
+
+# Refuse to expose sshd on boot if no authorized public keys are configured
+if [ ! -s "$HOME/.ssh/authorized_keys" ]; then
+	log "skipping sshd: $HOME/.ssh/authorized_keys is missing or empty"
+	exit 0
+fi
+
+if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x sshd >/dev/null 2>&1; then
+	log "sshd already running"
+	exit 0
+fi
+
 if command -v sshd >/dev/null 2>&1; then
-	sshd
+	if sshd >>"$LOG_FILE" 2>&1; then
+		log "sshd started"
+	else
+		log "error: sshd failed to start"
+		exit 1
+	fi
 fi

@@ -80,7 +80,6 @@ export _JAVA_AWT_WM_NONREPARENTING="1"
 export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
 export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
 if [ "$DWM_DARK_THEME" = "true" ]; then
-    export GTK_THEME="${GTK_THEME:-Adwaita-dark}"
     export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
     export COLORFGBG="${COLORFGBG:-15;0}"
 fi
@@ -117,8 +116,11 @@ GPU_ENV_FILE="$XDG_RUNTIME_DIR/dwm-gpu-${DISPLAY_NUM}.env"
 X11_PROFILE_FILE="$XDG_RUNTIME_DIR/dwm-x11-profile-${DISPLAY_NUM}"
 EVENT_FIFO="$XDG_RUNTIME_DIR/dwm-events-${DISPLAY_NUM}.fifo"
 APP_LOG_FIFO="$XDG_RUNTIME_DIR/dwm-x11log-${DISPLAY_NUM}.fifo"
-VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
+VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$SYS_PREFIX/tmp/.virgl_test}"
 CLIP_SOCKET="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.sock"
+CLIP_LOCK="$XDG_RUNTIME_DIR/termux-clip-${DISPLAY_NUM}.lock"
+ANDROID_USER_ID="${TERMUX__USER_ID:-0}"
+case "$ANDROID_USER_ID" in *[!0-9]*|"") ANDROID_USER_ID="0" ;; esac
 
 X11_WATCHER_PID=""
 APP_WATCHER_PID=""
@@ -178,8 +180,9 @@ read_pid_file() {
     if command -v dots_read_pid >/dev/null 2>&1; then
         dots_read_pid "$1"
     elif [ -r "$1" ]; then
-        IFS= read -r _rpf_val <"$1" || _rpf_val=""
-        printf '%s\n' "$_rpf_val"
+        _rpf_val=""
+        IFS= read -r _rpf_val <"$1" || :
+        [ -n "$_rpf_val" ] && printf '%s\n' "$_rpf_val"
     fi
 }
 
@@ -203,18 +206,29 @@ EOF
 
 acquire_supervisor_lock() {
     if (umask 077 && mkdir "$SUP_LOCK_DIR" 2>/dev/null); then
-        printf '%s\n' "$$" >"$SUP_LOCK_DIR/pid"
+        printf '%s\n' "$$" >"$SUP_LOCK_DIR/pid.tmp" && mv -f "$SUP_LOCK_DIR/pid.tmp" "$SUP_LOCK_DIR/pid"
         HAS_LOCK=1
+        trap release_supervisor_lock EXIT
         return 0
+    fi
+    # Brief wait in case another supervisor just created the lock dir and is writing pid
+    if [ ! -s "$SUP_LOCK_DIR/pid" ]; then
+        sleep_short 0.1
     fi
     _asl_pid="$(read_pid_file "$SUP_LOCK_DIR/pid")"
     if [ -n "$_asl_pid" ] && [ "$_asl_pid" != "$$" ] && kill -0 "$_asl_pid" 2>/dev/null; then
+        terminate_pid "$_asl_pid" 40
         stop_existing_session 0
+    fi
+    # Only clear lock dir if the previous holder is confirmed dead
+    if [ -n "$_asl_pid" ] && [ "$_asl_pid" != "$$" ] && kill -0 "$_asl_pid" 2>/dev/null; then
+        die "another supervisor (pid $_asl_pid) is still active on $DISPLAY ($SUP_LOCK_DIR)"
     fi
     rm -rf "$SUP_LOCK_DIR" 2>/dev/null || :
     if (umask 077 && mkdir "$SUP_LOCK_DIR" 2>/dev/null); then
-        printf '%s\n' "$$" >"$SUP_LOCK_DIR/pid"
+        printf '%s\n' "$$" >"$SUP_LOCK_DIR/pid.tmp" && mv -f "$SUP_LOCK_DIR/pid.tmp" "$SUP_LOCK_DIR/pid"
         HAS_LOCK=1
+        trap release_supervisor_lock EXIT
         return 0
     fi
     die "another supervisor is starting on $DISPLAY ($SUP_LOCK_DIR)"
@@ -277,7 +291,7 @@ terminate_pgid() {
 
 stop_termux_x11_app() {
     if command -v am >/dev/null 2>&1; then
-        am broadcast -a com.termux.x11.ACTION_STOP -p com.termux.x11 >/dev/null 2>&1 || :
+        am broadcast --user "$ANDROID_USER_ID" -a com.termux.x11.ACTION_STOP -p com.termux.x11 >/dev/null 2>&1 || :
     fi
 }
 
@@ -343,10 +357,14 @@ apply_gpu_env() {
     # Confine umask 077 to subshell so child session processes keep standard umask
     (
         umask 077
+        _age_disp_safe="$(printf '%s' "$DISPLAY" | tr '\r\n' '  ')"
         {
-            printf '# Active dwm GPU & HiDPI stack snapshot for DISPLAY=%s\n' "$DISPLAY"
+            printf '# Active dwm GPU & HiDPI stack snapshot for DISPLAY=%s\n' "$_age_disp_safe"
             printf 'export DISPLAY=%s\n' "$(sh_quote "$DISPLAY")"
             printf '%s\n' "$_age_script"
+            if [ -n "${GPU_VIRGL_SOCKET:-}" ]; then
+                printf 'export GPU_VIRGL_SOCKET=%s\n' "$(sh_quote "$GPU_VIRGL_SOCKET")"
+            fi
             printf 'export CHROMIUM_USER_FLAGS=%s\n' "$(sh_quote "${CHROMIUM_USER_FLAGS:-}")"
             printf 'export GDK_SCALE=%s\n' "$(sh_quote "$GDK_SCALE")"
             printf 'export GDK_DPI_SCALE=%s\n' "$(sh_quote "$GDK_DPI_SCALE")"
@@ -378,16 +396,26 @@ start_virgl_bridge() {
         fi
     fi
 
+    # Pass --socket-path as discrete quoted arguments when socket differs from compiled default
+    set -f
+    # shellcheck disable=SC2086
+    set -- $_svb_cmd
+    set +f
+    _svb_default_sock="$SYS_PREFIX/tmp/.virgl_test"
+    if [ "$VIRGL_SOCKET" != "$_svb_default_sock" ]; then
+        if "$1" -? 2>&1 | grep -q -- '--socket-path'; then
+            set -- "$@" --socket-path "$VIRGL_SOCKET"
+        fi
+    fi
+
     rm -f "$VIRGL_SOCKET"
-    log "Starting VirGL bridge: $_svb_cmd (VK_ICD=${VK_ICD_FILENAMES:-auto})"
+    log "Starting VirGL bridge: $* (VK_ICD=${VK_ICD_FILENAMES:-auto})"
     _svb_setsid=""
     command -v setsid >/dev/null 2>&1 && _svb_setsid="setsid"
-    # Word splitting on resolved virgl command is intentional
-    # shellcheck disable=SC2086
     $_svb_setsid env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u MESA_LOADER_DRIVER_OVERRIDE \
         -u LIBGL_KOPPER_DISABLE -u EGL_LOG_LEVEL -u MESA_NO_ERROR -u MESA_EXTENSION_OVERRIDE \
         -u MESA_GL_VERSION_OVERRIDE -u MESA_GLSL_VERSION_OVERRIDE -u VTEST_SOCKET_NAME \
-        $_svb_cmd >>"$LOG_FILE" 2>&1 </dev/null &
+        "$@" >>"$LOG_FILE" 2>&1 </dev/null &
     VIRGL_PID=$!
     printf '%s\n' "$VIRGL_PID" >"$VIRGL_PID_FILE"
 
@@ -444,18 +472,25 @@ pulse_is_healthy() {
     pulseaudio --check >/dev/null 2>&1 || return 1
     [ -S "$PULSE_RUNTIME_PATH/native" ] || return 1
     if command -v pactl >/dev/null 2>&1; then
-        run_with_timeout 2 pactl info >/dev/null 2>&1 || return 1
+        run_with_timeout 2 env PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native" pactl info >/dev/null 2>&1 || return 1
     fi
     return 0
 }
 
 kill_pulse_daemon() {
     _kpd_pid="$(read_pid_file "$PULSE_RUNTIME_PATH/pid")"
+    _kpd_uid="$(id -u)"
     run_with_timeout 2 pulseaudio --kill >/dev/null 2>&1 || :
 
     _kpd_i=0
     while [ "$_kpd_i" -lt 20 ]; do
-        if ! pulseaudio --check >/dev/null 2>&1; then
+        _kpd_alive=0
+        pulseaudio --check >/dev/null 2>&1 && _kpd_alive=1
+        [ -n "$_kpd_pid" ] && kill -0 "$_kpd_pid" 2>/dev/null && _kpd_alive=1
+        if command -v pgrep >/dev/null 2>&1 && pgrep -u "$_kpd_uid" -x pulseaudio >/dev/null 2>&1; then
+            _kpd_alive=1
+        fi
+        if [ "$_kpd_alive" -eq 0 ]; then
             rm -f "$PULSE_RUNTIME_PATH/pid" "$PULSE_RUNTIME_PATH/native"
             return 0
         fi
@@ -465,8 +500,11 @@ kill_pulse_daemon() {
 
     if [ -n "$_kpd_pid" ] && kill -0 "$_kpd_pid" 2>/dev/null; then
         terminate_pid "$_kpd_pid" 10
-    elif command -v pkill >/dev/null 2>&1; then
-        pkill -9 -u "$(id -u)" -x pulseaudio >/dev/null 2>&1 || :
+    fi
+    if command -v pkill >/dev/null 2>&1 && pgrep -u "$_kpd_uid" -x pulseaudio >/dev/null 2>&1; then
+        pkill -TERM -u "$_kpd_uid" -x pulseaudio >/dev/null 2>&1 || :
+        sleep_short 0.3
+        pkill -KILL -u "$_kpd_uid" -x pulseaudio >/dev/null 2>&1 || :
     fi
     rm -f "$PULSE_RUNTIME_PATH/pid" "$PULSE_RUNTIME_PATH/native"
 }
@@ -562,7 +600,10 @@ stop_existing_session() {
 
     if [ -f "$X11_PID_FILE" ]; then
         _ses_xpid="$(read_pid_file "$X11_PID_FILE")"
-        [ -n "$_ses_xpid" ] && terminate_pid "$_ses_xpid" 15
+        if [ -n "$_ses_xpid" ]; then
+            command -v setsid >/dev/null 2>&1 && terminate_pgid "$_ses_xpid" 15
+            terminate_pid "$_ses_xpid" 15
+        fi
         rm -f "$X11_PID_FILE"
     fi
 
@@ -574,23 +615,33 @@ stop_existing_session() {
 
     if [ "$_ses_stopped" -eq 0 ] && command -v pgrep >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
         _ses_uid="$(id -u)"
+        _ses_disp_re="(^|[[:space:]]):${DISPLAY_NUM}([[:space:]]|$)"
         if pgrep -u "$_ses_uid" -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1; then
             pkill -TERM -u "$_ses_uid" -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || :
             sleep_short 0.2
             pkill -KILL -u "$_ses_uid" -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || :
         fi
-        if pgrep -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || \
-           pgrep -u "$_ses_uid" -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1; then
-            pkill -TERM -u "$_ses_uid" -f "[t]ermux-x11.*$DISPLAY" >/dev/null 2>&1 || :
-            pkill -TERM -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || :
+        if pgrep -u "$_ses_uid" -f "[c]om\.termux\.x11.*$_ses_disp_re" >/dev/null 2>&1 || \
+           pgrep -u "$_ses_uid" -f "[t]ermux-x11.*$_ses_disp_re" >/dev/null 2>&1; then
+            pkill -TERM -u "$_ses_uid" -f "[t]ermux-x11.*$_ses_disp_re" >/dev/null 2>&1 || :
+            pkill -TERM -u "$_ses_uid" -f "[c]om\.termux\.x11.*$_ses_disp_re" >/dev/null 2>&1 || :
             sleep_short 0.2
-            pkill -KILL -u "$_ses_uid" -f "[c]om\.termux\.x11.*$DISPLAY" >/dev/null 2>&1 || :
+            pkill -KILL -u "$_ses_uid" -f "[t]ermux-x11.*$_ses_disp_re" >/dev/null 2>&1 || :
+            pkill -KILL -u "$_ses_uid" -f "[c]om\.termux\.x11.*$_ses_disp_re" >/dev/null 2>&1 || :
             stop_termux_x11_app
         elif [ "$_ses_force_app" -eq 1 ]; then
             stop_termux_x11_app
         fi
     elif [ "$_ses_force_app" -eq 1 ]; then
         stop_termux_x11_app
+    fi
+
+    # Remove stale supervisor lock if its owner is dead (when invoked via --stop)
+    if [ "$_ses_force_app" -eq 1 ] && [ -d "$SUP_LOCK_DIR" ]; then
+        _ses_lck_pid="$(read_pid_file "$SUP_LOCK_DIR/pid")"
+        if [ -z "$_ses_lck_pid" ] || ! kill -0 "$_ses_lck_pid" 2>/dev/null; then
+            rm -rf "$SUP_LOCK_DIR" 2>/dev/null || :
+        fi
     fi
 
     rm -f "$SOCKET_FILE" "$LOCK_FILE" "$GPU_ENV_FILE" "$X11_PROFILE_FILE" "$EVENT_FIFO" "$APP_LOG_FIFO" \
@@ -626,16 +677,19 @@ cleanup() {
     fi
     if [ -n "$SESSION_PID" ]; then
         if kill -0 "$SESSION_PID" 2>/dev/null || kill -0 "-$SESSION_PID" 2>/dev/null; then
-            kill -TERM "$SESSION_PID" 2>/dev/null || :
             if command -v setsid >/dev/null 2>&1; then
-                kill -TERM "-$SESSION_PID" 2>/dev/null || :
-            fi
-            if ! wait_pid_exit "$SESSION_PID" 25; then
-                log "Force-stopping remaining session processes..."
-                if command -v setsid >/dev/null 2>&1; then
-                    kill -KILL "-$SESSION_PID" 2>/dev/null || :
+                kill -TERM "-$SESSION_PID" "$SESSION_PID" 2>/dev/null || :
+                if ! wait_pgid_exit "$SESSION_PID" 30; then
+                    log "Force-stopping remaining session process group -$SESSION_PID..."
+                    kill -KILL "-$SESSION_PID" "$SESSION_PID" 2>/dev/null || :
+                    wait_pgid_exit "$SESSION_PID" 5 || :
                 fi
-                kill -KILL "$SESSION_PID" 2>/dev/null || :
+            else
+                kill -TERM "$SESSION_PID" 2>/dev/null || :
+                if ! wait_pid_exit "$SESSION_PID" 25; then
+                    log "Force-stopping remaining session process $SESSION_PID..."
+                    kill -KILL "$SESSION_PID" 2>/dev/null || :
+                fi
             fi
         fi
         SESSION_PID=""
@@ -650,6 +704,7 @@ cleanup() {
         X11_PID="$(read_pid_file "$X11_PID_FILE")"
     fi
     if [ -n "$X11_PID" ]; then
+        command -v setsid >/dev/null 2>&1 && terminate_pgid "$X11_PID" 15
         terminate_pid "$X11_PID" 15
         X11_PID=""
     fi
@@ -714,7 +769,7 @@ show_status() {
     if command -v pulseaudio >/dev/null 2>&1; then
         if pulse_is_healthy; then
             _ss_sink=""
-            command -v pactl >/dev/null 2>&1 && _ss_sink="$(run_with_timeout 2 pactl get-default-sink 2>/dev/null || true)"
+            command -v pactl >/dev/null 2>&1 && _ss_sink="$(run_with_timeout 2 env PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native" pactl get-default-sink 2>/dev/null || true)"
             _ss_audio="healthy (sink: ${_ss_sink:-unknown})"
         elif pulseaudio --check >/dev/null 2>&1; then
             _ss_audio="unresponsive (needs restart)"
@@ -778,7 +833,7 @@ show_status() {
 
 run_audit() {
     [ -x "$GPU_STACK_BIN" ] || die "'gpu-stack' not found at $GPU_STACK_BIN"
-    if [ -r "$GPU_ENV_FILE" ]; then
+    if [ -f "$GPU_ENV_FILE" ] && [ ! -L "$GPU_ENV_FILE" ] && [ -O "$GPU_ENV_FILE" ] && [ -r "$GPU_ENV_FILE" ]; then
         # shellcheck disable=SC1090
         . "$GPU_ENV_FILE"
     else
@@ -949,13 +1004,13 @@ main() {
     _m_x11_start_ts="$(date '+%m-%d %H:%M:%S.000')"
     (
         if command -v setsid >/dev/null 2>&1; then
-            setsid termux-x11 "$DISPLAY" -br -noreset -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 </dev/null &
+            setsid termux-x11 "$DISPLAY" -br -noreset -nolisten tcp -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 </dev/null 3>&- &
         else
-            termux-x11 "$DISPLAY" -br -noreset -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 </dev/null &
+            termux-x11 "$DISPLAY" -br -noreset -nolisten tcp -dpi "$X11_DPI" >>"$LOG_FILE" 2>&1 </dev/null 3>&- &
         fi
         _xw_pid=$!
         printf '%s\n' "$_xw_pid" >"$X11_PID_FILE"
-        trap 'kill -TERM "$_xw_pid" 2>/dev/null || :' TERM INT HUP
+        trap 'kill -TERM "-$_xw_pid" "$_xw_pid" 2>/dev/null || :' TERM INT HUP
         _xw_rc=0
         wait "$_xw_pid" || _xw_rc=$?
         printf 'x11 %s\n' "$_xw_rc" >&3
@@ -981,21 +1036,20 @@ main() {
         exit 1
     fi
 
-    # Non-deadlocking FIFO watcher for Termux:X11 Android app close
+    # Pipe-backed watcher (avoids FIFO write-end EOF deadlock if logcat exits)
     if [ "$DWM_EXIT_ON_APP_CLOSE" = "true" ] && [ -n "$X11_PID" ] && \
        command -v logcat >/dev/null 2>&1; then
-        rm -f "$APP_LOG_FIFO" "$LOGCAT_PID_FILE"
-        mkfifo -m 0600 "$APP_LOG_FIFO"
+        rm -f "$LOGCAT_PID_FILE"
         (
-            exec 4<>"$APP_LOG_FIFO"
-            logcat --pid="$X11_PID" -T "$_m_x11_start_ts" -v raw -s gles-renderer:D >&4 2>/dev/null </dev/null &
-            _aw_lpid=$!
-            printf '%s\n' "$_aw_lpid" >"$LOGCAT_PID_FILE"
-            trap 'kill -TERM "$_aw_lpid" 2>/dev/null || :; exec 4>&- 2>/dev/null || :; exit 0' TERM INT HUP
-
             _aw_connected=0
             _aw_nulls=0
-            while IFS= read -r _aw_line <&4; do
+            {
+                logcat --pid="$X11_PID" -T "$_m_x11_start_ts" -v raw -s gles-renderer:D 2>/dev/null </dev/null 3>&- &
+                _aw_lpid=$!
+                printf '%s\n' "$_aw_lpid" >"$LOGCAT_PID_FILE"
+                trap 'kill -TERM "$_aw_lpid" 2>/dev/null || :; exit 0' TERM INT HUP
+                wait "$_aw_lpid" 2>/dev/null || :
+            } | while IFS= read -r _aw_line; do
                 case "$_aw_line" in
                     "rendererSetWindow 0x0 "*|"rendererSetWindow (nil) "*|"rendererSetWindow 0 0 0"*)
                         if [ "$_aw_connected" -eq 1 ]; then
@@ -1012,10 +1066,6 @@ main() {
                         ;;
                 esac
             done
-
-            kill -TERM "$_aw_lpid" 2>/dev/null || :
-            wait "$_aw_lpid" 2>/dev/null || :
-            exec 4>&- 2>/dev/null || :
         ) >>"$LOG_FILE" 2>&1 </dev/null &
         APP_WATCHER_PID=$!
     fi
@@ -1023,17 +1073,17 @@ main() {
     sleep_short 0.2
     configure_x11_preferences
     if [ "${DWM_NO_ACTIVITY_LAUNCH:-0}" != "1" ] && command -v am >/dev/null 2>&1; then
-        am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || :
+        am start --user "$ANDROID_USER_ID" -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || :
     fi
 
     (
         _sw_setsid=""
         command -v setsid >/dev/null 2>&1 && _sw_setsid="setsid"
         if command -v dbus-run-session >/dev/null 2>&1; then
-            $_sw_setsid dbus-run-session -- "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
+            $_sw_setsid dbus-run-session -- "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null 3>&- &
         else
             log "Warning: dbus-run-session not found; starting without D-Bus"
-            $_sw_setsid "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null &
+            $_sw_setsid "$SCRIPT_PATH" --_session >>"$LOG_FILE" 2>&1 </dev/null 3>&- &
         fi
         _sw_pid=$!
         printf '%s\n' "$_sw_pid" >"$PGID_FILE"

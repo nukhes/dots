@@ -28,7 +28,10 @@ cleanup_gpu_workdir() {
         rm -rf "$GPU_WORK_DIR"
     fi
 }
-trap cleanup_gpu_workdir EXIT INT TERM HUP
+trap cleanup_gpu_workdir EXIT
+trap 'cleanup_gpu_workdir; trap - INT; kill -INT $$' INT
+trap 'cleanup_gpu_workdir; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup_gpu_workdir; trap - HUP; kill -HUP $$' HUP
 
 # ---------------------------------------------------------------------------
 # POSIX utilities (no bashisms, no hardcoded paths)
@@ -165,12 +168,16 @@ is_wrapper_icd_name() {
 }
 
 find_vulkan_icds() {
-    # Sets:
-    #   FOUND_NATIVE_ICD   (first direct hardware ICD, e.g. freedreno/radeon/intel/panfrost)
-    #   FOUND_WRAPPER_ICD  (first Android/wrapper hardware ICD)
-    #   FOUND_SW_ICD       (first software Vulkan ICD, e.g. lavapipe)
-    #   FOUND_TURNIP_ICD   (freedreno ICD if present)
+    # Sets newline-separated lists:
+    #   FOUND_NATIVE_ICDS   (direct hardware ICDs, e.g. freedreno/radeon/intel/panfrost)
+    #   FOUND_WRAPPER_ICDS  (Android/wrapper hardware ICDs)
+    #   FOUND_NATIVE_ICD    (first native ICD, kept for compatibility)
+    #   FOUND_WRAPPER_ICD   (first wrapper ICD, kept for compatibility)
+    #   FOUND_SW_ICD        (first software Vulkan ICD, e.g. lavapipe)
+    #   FOUND_TURNIP_ICD    (freedreno ICD if present)
     _fvi_prefix="$1"
+    FOUND_NATIVE_ICDS=""
+    FOUND_WRAPPER_ICDS=""
     FOUND_NATIVE_ICD=""
     FOUND_WRAPPER_ICD=""
     FOUND_SW_ICD=""
@@ -198,8 +205,26 @@ find_vulkan_icds() {
             esac
             if is_wrapper_icd_name "$_fvi_f"; then
                 [ -z "$FOUND_WRAPPER_ICD" ] && FOUND_WRAPPER_ICD="$_fvi_f"
+                case "
+$FOUND_WRAPPER_ICDS
+" in
+                    *"
+$_fvi_f
+"*) ;;
+                    *) FOUND_WRAPPER_ICDS="${FOUND_WRAPPER_ICDS:+$FOUND_WRAPPER_ICDS
+}$_fvi_f" ;;
+                esac
             else
                 [ -z "$FOUND_NATIVE_ICD" ] && FOUND_NATIVE_ICD="$_fvi_f"
+                case "
+$FOUND_NATIVE_ICDS
+" in
+                    *"
+$_fvi_f
+"*) ;;
+                    *) FOUND_NATIVE_ICDS="${FOUND_NATIVE_ICDS:+$FOUND_NATIVE_ICDS
+}$_fvi_f" ;;
+                esac
             fi
         done
         set -f
@@ -269,12 +294,13 @@ probe_vulkan_icd() {
     esac
 
     # Check Mesa 25+/26+ Zink hard requirements:
-    #   1) VK_EXT_robustness2 or VK_KHR_robustness2 (nullDescriptor)
-    #   2) VK_EXT_extended_dynamic_state (or Vulkan 1.4+)
-    if grep -qE 'VK_(EXT|KHR)_robustness2' "$_pvi_tmp"; then
+    #   1) VK_EXT_robustness2 or VK_KHR_robustness2 with nullDescriptor = true
+    #   2) VK_EXT_extended_dynamic_state (exact name, not v2/v3 substring) or Vulkan 1.4+
+    if grep -qE 'VK_(EXT|KHR)_robustness2([[:space:]:]|$)' "$_pvi_tmp" && \
+       grep -qE 'nullDescriptor[[:space:]]*=[[:space:]]*true' "$_pvi_tmp"; then
         VK_PROBE_HAS_ROBUSTNESS2=1
     fi
-    if grep -q 'VK_EXT_extended_dynamic_state' "$_pvi_tmp"; then
+    if grep -qE 'VK_EXT_extended_dynamic_state([[:space:]:]|$)' "$_pvi_tmp"; then
         VK_PROBE_HAS_EDS=1
     else
         case "$VK_PROBE_API" in
@@ -288,6 +314,7 @@ probe_vulkan_icd() {
 
 probe_zink_live() {
     # Live X11 probe for Zink only when DISPLAY is actively reachable.
+    # Unset software isolation guards so active virgl/swrast sessions don't taint probe.
     _pzl_icd="$1"
     [ -n "${DISPLAY:-}" ] || return 2
     command -v glxinfo >/dev/null 2>&1 || return 2
@@ -296,6 +323,8 @@ probe_zink_live() {
     fi
 
     _pzl_out="$(run_with_timeout 5 env \
+        -u LIBGL_ALWAYS_SOFTWARE \
+        -u LIBGL_KOPPER_DISABLE \
         VK_ICD_FILENAMES="$_pzl_icd" \
         VK_DRIVER_FILES="$_pzl_icd" \
         GALLIUM_DRIVER=zink \
@@ -305,7 +334,8 @@ probe_zink_live() {
     if printf '%s\n' "$_pzl_out" | grep -q 'unable to open display'; then
         return 2
     fi
-    if printf '%s\n' "$_pzl_out" | grep -q 'Accelerated: yes'; then
+    if printf '%s\n' "$_pzl_out" | grep -q 'Accelerated: yes' && \
+       printf '%s\n' "$_pzl_out" | grep -qi 'zink'; then
         return 0
     fi
     return 1
@@ -374,17 +404,17 @@ resolve_virgl_args() {
             fi
             ;;
         *)
+            printf 'gpu-stack: warning: unknown virgl backend "%s"; defaulting to native\n' "$_rva_req" >&2
             VIRGL_RESOLVED_BACKEND="native"
             ;;
     esac
 
-    if [ -n "$_rva_sock" ] && virgl_supports_flag '--socket-path'; then
-        if [ -n "$VIRGL_RESOLVED_ARGS" ]; then
-            VIRGL_RESOLVED_ARGS="$VIRGL_RESOLVED_ARGS --socket-path $_rva_sock"
-        else
-            VIRGL_RESOLVED_ARGS="--socket-path $_rva_sock"
-        fi
-    fi
+    # Note: --socket-path is intentionally NOT concatenated into VIRGL_RESOLVED_ARGS
+    # so callers can pass --socket-path "$VIRGL_SOCKET" safely even if the path contains spaces.
+}
+
+sanitize_one_line() {
+    printf '%s' "$1" | tr '\r\n' '  '
 }
 
 # ---------------------------------------------------------------------------
@@ -415,18 +445,20 @@ resolve_stack() {
     if [ -n "$REQ_ICD" ]; then
         _rs_candidates="$REQ_ICD"
     else
-        [ -n "$FOUND_NATIVE_ICD" ] && _rs_candidates="$FOUND_NATIVE_ICD"
-        if [ -n "$FOUND_WRAPPER_ICD" ]; then
+        [ -n "$FOUND_NATIVE_ICDS" ] && _rs_candidates="$FOUND_NATIVE_ICDS"
+        if [ -n "$FOUND_WRAPPER_ICDS" ]; then
             _rs_candidates="${_rs_candidates:+$_rs_candidates
-}$FOUND_WRAPPER_ICD"
+}$FOUND_WRAPPER_ICDS"
         fi
     fi
 
     _rs_old_ifs="$IFS"
     IFS='
 '
+    set -f
     for _rs_icd in $_rs_candidates; do
-        [ -n "$_rs_icd" ] || continue
+        set +f
+        [ -n "$_rs_icd" ] || { set -f; continue; }
         if probe_vulkan_icd "$_rs_icd"; then
             ACTIVE_VK_ICD="$_rs_icd"
             ACTIVE_VK_NAME="$VK_PROBE_NAME"
@@ -434,7 +466,9 @@ resolve_stack() {
             ACTIVE_VK_DRIVER="$VK_PROBE_DRIVER"
             break
         fi
+        set -f
     done
+    set +f
     IFS="$_rs_old_ifs"
 
     # Evaluate whether Mesa Zink can run on ACTIVE_VK_ICD
@@ -551,7 +585,7 @@ resolve_stack() {
             ;;
         *)
             ACTIVE_GL_BACKEND="swrast"
-            ACTIVE_REASON="unknown mode '$REQ_MODE'; software fallback"
+            ACTIVE_REASON="unknown mode '$(sanitize_one_line "$REQ_MODE")'; software fallback"
             ;;
     esac
 
@@ -587,7 +621,8 @@ resolve_stack() {
 cmd_env() {
     resolve_stack "${1:-}" "${2:-}"
 
-    printf '# Generated by gpu-stack (%s)\n' "$ACTIVE_REASON"
+    _ce_safe_reason="$(sanitize_one_line "$ACTIVE_REASON")"
+    printf '# Generated by gpu-stack (%s)\n' "$_ce_safe_reason"
     if [ "$HOST_PLATFORM" = "termux-android" ] || [ "$ACTIVE_GL_BACKEND" != "native" ]; then
         printf 'unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE MESA_NO_ERROR MESA_EXTENSION_OVERRIDE MESA_GL_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE VK_ICD_FILENAMES VK_DRIVER_FILES\n'
         emit_export XDG_DATA_DIRS "$HOST_XDG_DATA_DIRS"
@@ -733,7 +768,18 @@ cmd_audit() {
         fi
     fi
 
-    # 3. GLX check (base session + on-demand gpu wrapper when backend=virgl)
+    # 3. VirGL socket health BEFORE gpu wrapper checks (so on-demand spawn cannot mask a dead bridge)
+    if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] || [ "${GALLIUM_DRIVER:-}" = "virpipe" ]; then
+        _aud_sock="${GPU_VIRGL_SOCKET:-$(detect_prefix)/tmp/.virgl_test}"
+        if [ -S "$_aud_sock" ]; then
+            printf '[PASS] VirGL socket active: %s\n' "$_aud_sock"
+        else
+            printf '[FAIL] VirGL backend active but socket missing: %s\n' "$_aud_sock"
+            _aud_fail=1
+        fi
+    fi
+
+    # 4. GLX check (base session + on-demand gpu wrapper when backend=virgl)
     if command -v glxinfo >/dev/null 2>&1; then
         _aud_glx="$(run_with_timeout 5 glxinfo -B 2>/dev/null || true)"
         _aud_glx_ren="$(printf '%s\n' "$_aud_glx" | sed -n 's/^OpenGL renderer string:[[:space:]]*//p' | head -n 1)"
@@ -749,7 +795,7 @@ cmd_audit() {
             fi
             _aud_gpu_bin="$(command -v gpu 2>/dev/null || printf '%s\n' "$HOME/bin/gpu")"
             if [ -x "$_aud_gpu_bin" ]; then
-                _aud_gglx="$(run_with_timeout 5 "$_aud_gpu_bin" glxinfo -B 2>/dev/null || true)"
+                _aud_gglx="$(run_with_timeout 5 env GPU_VIRGL_NO_AUTOSTART=1 "$_aud_gpu_bin" glxinfo -B 2>/dev/null || true)"
                 _aud_gglx_ren="$(printf '%s\n' "$_aud_gglx" | sed -n 's/^OpenGL renderer string:[[:space:]]*//p' | head -n 1)"
                 _aud_gglx_ver="$(printf '%s\n' "$_aud_gglx" | sed -n 's/^OpenGL version string:[[:space:]]*//p' | head -n 1)"
                 _aud_gglx_acc="$(printf '%s\n' "$_aud_gglx" | sed -n 's/^[[:space:]]*Accelerated:[[:space:]]*//p' | head -n 1)"
@@ -775,17 +821,17 @@ cmd_audit() {
         fi
     fi
 
-    # 4. EGL / GLES X11 check (via gpu wrapper when backend=virgl)
+    # 5. EGL / GLES X11 check (via gpu wrapper when backend=virgl)
     if command -v eglinfo >/dev/null 2>&1; then
         if [ "${GPU_STACK_BACKEND:-}" = "virgl" ]; then
             _aud_gpu_bin="$(command -v gpu 2>/dev/null || printf '%s\n' "$HOME/bin/gpu")"
             if [ -x "$_aud_gpu_bin" ]; then
-                _aud_egl="$(run_with_timeout 5 "$_aud_gpu_bin" eglinfo -B 2>/dev/null | sed -n '/X11 platform/,/Surfaceless platform/p' || true)"
+                _aud_egl="$(run_with_timeout 5 env GPU_VIRGL_NO_AUTOSTART=1 "$_aud_gpu_bin" eglinfo -B -p x11 2>/dev/null || true)"
             else
                 _aud_egl=""
             fi
         else
-            _aud_egl="$(run_with_timeout 5 eglinfo -B 2>/dev/null | sed -n '/X11 platform/,/Surfaceless platform/p' || true)"
+            _aud_egl="$(run_with_timeout 5 eglinfo -B -p x11 2>/dev/null || true)"
         fi
         _aud_egl_ren="$(printf '%s\n' "$_aud_egl" | sed -n 's/^OpenGL ES profile renderer:[[:space:]]*//p' | head -n 1)"
         _aud_egl_ver="$(printf '%s\n' "$_aud_egl" | sed -n 's/^OpenGL ES profile version:[[:space:]]*//p' | head -n 1)"
@@ -793,17 +839,6 @@ cmd_audit() {
             printf '[PASS] EGL/GLES X11: %s | %s\n' "$_aud_egl_ren" "$_aud_egl_ver"
         else
             printf '[FAIL] EGL X11 initialization failed\n'
-            _aud_fail=1
-        fi
-    fi
-
-    # 5. VirGL socket health (if virgl backend or virpipe active)
-    if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] || [ "${GALLIUM_DRIVER:-}" = "virpipe" ]; then
-        _aud_sock="${GPU_VIRGL_SOCKET:-$(detect_tmpdir)/.virgl_test}"
-        if [ -S "$_aud_sock" ]; then
-            printf '[PASS] VirGL socket active: %s\n' "$_aud_sock"
-        else
-            printf '[FAIL] VirGL backend active but socket missing: %s\n' "$_aud_sock"
             _aud_fail=1
         fi
     fi

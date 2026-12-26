@@ -38,10 +38,10 @@ dots_detect_prefix() {
 		printf '%s\n' "$PREFIX"
 	elif [ "$(dots_detect_os)" = "termux" ] && [ -d /data/data/com.termux/files/usr ]; then
 		printf '/data/data/com.termux/files/usr\n'
+	elif [ "$(dots_detect_os)" = "darwin" ] && [ -d /opt/homebrew ]; then
+		printf '/opt/homebrew\n'
 	elif [ "$(dots_os_family)" = "bsd" ] && [ -d /usr/local ]; then
 		printf '/usr/local\n'
-	elif [ -d /usr/X11R6 ] && [ "$(dots_detect_os)" = "openbsd" ]; then
-		printf '/usr/X11R6\n'
 	else
 		printf '/usr\n'
 	fi
@@ -61,6 +61,7 @@ dots_detect_tmpdir() {
 
 # Prepend directories in argument order ahead of existing PATH, deduplicating
 # and promoting them if they already appeared later in PATH.
+# Uses pure parameter expansion (no IFS word-splitting) so zsh behaves identically to POSIX sh.
 dots_prepend_path() {
 	_dpp_new=""
 	for _dpp_d in "$@"; do
@@ -71,22 +72,36 @@ dots_prepend_path() {
 		esac
 	done
 
-	_dpp_old_ifs="$IFS"
-	IFS=:
-	set -f
-	for _dpp_d in ${PATH:-}; do
+	_dpp_rest="${PATH:-}"
+	while [ -n "$_dpp_rest" ]; do
+		case "$_dpp_rest" in
+			*:*)
+				_dpp_d="${_dpp_rest%%:*}"
+				_dpp_rest="${_dpp_rest#*:}"
+				;;
+			*)
+				_dpp_d="$_dpp_rest"
+				_dpp_rest=""
+				;;
+		esac
 		[ -n "$_dpp_d" ] || continue
 		case ":$_dpp_new:" in
 			*":$_dpp_d:"*) ;;
 			*) _dpp_new="${_dpp_new:+$_dpp_new:}$_dpp_d" ;;
 		esac
 	done
-	set +f
-	IFS="$_dpp_old_ifs"
 
 	PATH="$_dpp_new"
 	export PATH
-	unset _dpp_new _dpp_d _dpp_old_ifs
+	unset _dpp_new _dpp_d _dpp_rest
+}
+
+dots_dir_is_private_owned() {
+	_ddp_dir="$1"
+	[ -d "$_ddp_dir" ] && [ ! -L "$_ddp_dir" ] && [ -O "$_ddp_dir" ] && [ -w "$_ddp_dir" ]
+	_ddp_rc=$?
+	unset _ddp_dir
+	return "$_ddp_rc"
 }
 
 dots_init_xdg() {
@@ -97,15 +112,19 @@ dots_init_xdg() {
 
 	_dix_prefix="$(dots_detect_prefix)"
 	_dix_tmp="$(dots_detect_tmpdir "$_dix_prefix")"
+	_dix_tmp_norm="${_dix_tmp%/}"
+	_dix_cur="${XDG_RUNTIME_DIR:-}"
+	_dix_cur_norm="${_dix_cur%/}"
 
-	# Never accept world-writable shared /tmp or /var/tmp as XDG_RUNTIME_DIR
+	# Never accept shared /tmp, /var/tmp, or raw $TMPDIR itself (prevents split-brain
+	# between $TMPDIR and $TMPDIR/runtime-<uid> and protects against /tmp hijacks).
 	_dix_need_rt=0
-	case "${XDG_RUNTIME_DIR:-}" in
-		""|/tmp|/tmp/|/var/tmp|/var/tmp/)
+	case "$_dix_cur_norm" in
+		""|/tmp|/var/tmp|"$_dix_tmp_norm")
 			_dix_need_rt=1
 			;;
 		*)
-			if [ ! -d "$XDG_RUNTIME_DIR" ] || [ ! -w "$XDG_RUNTIME_DIR" ]; then
+			if ! dots_dir_is_private_owned "$_dix_cur"; then
 				_dix_need_rt=1
 			fi
 			;;
@@ -113,18 +132,26 @@ dots_init_xdg() {
 
 	if [ "$_dix_need_rt" -eq 1 ]; then
 		_dix_uid="$(id -u 2>/dev/null || printf '0')"
-		XDG_RUNTIME_DIR="${_dix_tmp%/}/runtime-${_dix_uid}"
-		if [ ! -d "$XDG_RUNTIME_DIR" ]; then
-			mkdir -p -m 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || :
+		_dix_cand="${_dix_tmp_norm}/runtime-${_dix_uid}"
+		if [ ! -e "$_dix_cand" ] && [ ! -L "$_dix_cand" ]; then
+			(umask 077 && mkdir -p -m 0700 "$_dix_cand") 2>/dev/null || :
 		fi
-		chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || :
+		if dots_dir_is_private_owned "$_dix_cand" && chmod 700 "$_dix_cand" 2>/dev/null; then
+			XDG_RUNTIME_DIR="$_dix_cand"
+		else
+			# Safe private fallback if /tmp/runtime-<uid> was pre-created by another user
+			_dix_fb="${XDG_STATE_HOME}/runtime"
+			(umask 077 && mkdir -p -m 0700 "$_dix_fb") 2>/dev/null || :
+			chmod 700 "$_dix_fb" 2>/dev/null || :
+			XDG_RUNTIME_DIR="$_dix_fb"
+		fi
 	fi
 	export XDG_RUNTIME_DIR
 
 	# Prevent Python from dropping __pycache__ inside ~/bin
 	export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 
-	unset _dix_prefix _dix_tmp _dix_need_rt _dix_uid
+	unset _dix_prefix _dix_tmp _dix_tmp_norm _dix_cur _dix_cur_norm _dix_need_rt _dix_uid _dix_cand _dix_fb _ddp_rc
 }
 
 dots_init_env() {
@@ -140,8 +167,9 @@ dots_sh_quote() {
 
 dots_read_pid() {
 	if [ -r "$1" ]; then
-		IFS= read -r _drp_val <"$1" || _drp_val=""
-		printf '%s\n' "$_drp_val"
+		_drp_val=""
+		IFS= read -r _drp_val <"$1" || :
+		[ -n "$_drp_val" ] && printf '%s\n' "$_drp_val"
 		unset _drp_val
 	fi
 }
@@ -151,10 +179,12 @@ dots_mktemp_dir() {
 	_dmd_tag="${1:-dots}"
 	_dmd_base="${2:-$(dots_detect_tmpdir)}"
 	if command -v mktemp >/dev/null 2>&1; then
-		mktemp -d "${_dmd_base%/}/${_dmd_tag}.XXXXXX"
-		_dmd_rc=$?
+		if mktemp -d "${_dmd_base%/}/${_dmd_tag}.XXXXXX"; then
+			unset _dmd_tag _dmd_base
+			return 0
+		fi
 		unset _dmd_tag _dmd_base
-		return "$_dmd_rc"
+		return 1
 	fi
 	_dmd_i=0
 	while [ "$_dmd_i" -lt 64 ]; do
@@ -186,11 +216,14 @@ dots_run_timeout() {
 			_DOTS_TIMEOUT_MODE="none"
 		fi
 	fi
+	_drt_rc=0
 	case "$_DOTS_TIMEOUT_MODE" in
-		kill)  timeout -k 1 "$_drt_sec" "$@" ;;
-		basic) timeout "$_drt_sec" "$@" ;;
-		*)     "$@" ;;
+		kill)  timeout -k 1 "$_drt_sec" "$@" || _drt_rc=$? ;;
+		basic) timeout "$_drt_sec" "$@" || _drt_rc=$? ;;
+		*)     "$@" || _drt_rc=$? ;;
 	esac
+	unset _drt_sec
+	return "$_drt_rc"
 }
 
 # Portable fractional sleep (strict POSIX sleep only guarantees integers)
@@ -198,7 +231,11 @@ _DOTS_FLOAT_SLEEP=""
 dots_sleep() {
 	_ds_dur="$1"
 	case "$_ds_dur" in
-		*[!0-9.]*|"") sleep 1; return 0 ;;
+		*[!0-9.]*|"")
+			unset _ds_dur
+			sleep 1
+			return 0
+			;;
 		*.*)
 			if [ -z "$_DOTS_FLOAT_SLEEP" ]; then
 				if sleep 0.01 >/dev/null 2>&1; then
@@ -234,10 +271,16 @@ dots_canonical_path() {
 		_dcp_link="$(readlink "$_dcp_p" 2>/dev/null)" || break
 		case "$_dcp_link" in
 			/*) _dcp_p="$_dcp_link" ;;
-			*)  _dcp_p="${_dcp_dir}/${_dcp_link}" ;;
+			*)  _dcp_p="${_dcp_dir%/}/${_dcp_link}" ;;
 		esac
 		_dcp_depth=$((_dcp_depth + 1))
 	done
+	if [ -d "$_dcp_p" ]; then
+		_dcp_dir="$(CDPATH= cd -- "$_dcp_p" 2>/dev/null && pwd -P)" || _dcp_dir="$_dcp_p"
+		printf '%s\n' "$_dcp_dir"
+		unset _dcp_p _dcp_depth _dcp_dir _dcp_link
+		return 0
+	fi
 	_dcp_dir="$(CDPATH= cd -- "$(dirname -- "$_dcp_p")" 2>/dev/null && pwd -P)" || {
 		printf '%s\n' "$_dcp_p"
 		unset _dcp_p _dcp_depth _dcp_dir _dcp_link
@@ -259,7 +302,7 @@ dots_resolve_display_scaling() {
 			*)
 				if [ "$DWM_DPI" -ge 72 ] && [ "$DWM_DPI" -le 480 ]; then
 					_rds_dpi="$DWM_DPI"
-					_rds_scale="$(awk -v d="$_rds_dpi" 'BEGIN {
+					_rds_scale="$(LC_ALL=C awk -v d="$_rds_dpi" 'BEGIN {
 						out = sprintf("%.2f", d / 96.0);
 						sub(/\.?0+$/, "", out);
 						print out;
@@ -271,7 +314,7 @@ dots_resolve_display_scaling() {
 	fi
 
 	if [ -z "$_rds_dpi" ] && [ -n "${DWM_SCALE:-}" ] && [ "$DWM_SCALE" != "auto" ]; then
-		_rds_valid="$(awk -v s="$DWM_SCALE" 'BEGIN {
+		_rds_valid="$(LC_ALL=C awk -v s="$DWM_SCALE" 'BEGIN {
 			if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s + 0 >= 0.75 && s + 0 <= 4.0) {
 				out = sprintf("%.2f", s + 0);
 				sub(/\.?0+$/, "", out);
@@ -280,7 +323,7 @@ dots_resolve_display_scaling() {
 		}')"
 		if [ -n "$_rds_valid" ]; then
 			_rds_scale="$_rds_valid"
-			_rds_dpi="$(awk -v s="$_rds_scale" 'BEGIN { printf "%d", int(96.0 * s + 0.5) }')"
+			_rds_dpi="$(LC_ALL=C awk -v s="$_rds_scale" 'BEGIN { printf "%d", int(96.0 * s + 0.5) }')"
 			_rds_reason="explicit DWM_SCALE=$_rds_scale"
 		fi
 	fi
@@ -310,7 +353,7 @@ dots_resolve_display_scaling() {
 			_rds_xr="$(sed -n 's/^[[:space:]]*Xft\.dpi[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$_rds_xrf" | head -n 1)"
 			if [ -n "$_rds_xr" ] && [ "$_rds_xr" -ge 72 ] && [ "$_rds_xr" -le 480 ]; then
 				_rds_dpi="$_rds_xr"
-				_rds_scale="$(awk -v d="$_rds_dpi" 'BEGIN {
+				_rds_scale="$(LC_ALL=C awk -v d="$_rds_dpi" 'BEGIN {
 					out = sprintf("%.2f", d / 96.0);
 					sub(/\.?0+$/, "", out);
 					print out;
@@ -331,7 +374,7 @@ dots_resolve_display_scaling() {
 	X11_DPI="$_rds_dpi"
 	DISPLAY_SCALE_REASON="$_rds_reason"
 
-	_rds_gdk_scale="$(awk -v s="$DISPLAY_SCALE" 'BEGIN {
+	_rds_gdk_scale="$(LC_ALL=C awk -v s="$DISPLAY_SCALE" 'BEGIN {
 		v = s + 0;
 		if (v <= 1.25) { print 1; }
 		else {
@@ -340,7 +383,7 @@ dots_resolve_display_scaling() {
 			print c;
 		}
 	}')"
-	_rds_gdk_dpi_scale="$(awk -v g="$_rds_gdk_scale" 'BEGIN {
+	_rds_gdk_dpi_scale="$(LC_ALL=C awk -v g="$_rds_gdk_scale" 'BEGIN {
 		if (g <= 1) { print 1; }
 		else {
 			out = sprintf("%.4f", 1.0 / g);
@@ -348,7 +391,7 @@ dots_resolve_display_scaling() {
 			print out;
 		}
 	}')"
-	_rds_cursor="$(awk -v s="$DISPLAY_SCALE" 'BEGIN { printf "%d", int(24.0 * s + 0.5) }')"
+	_rds_cursor="$(LC_ALL=C awk -v s="$DISPLAY_SCALE" 'BEGIN { printf "%d", int(24.0 * s + 0.5) }')"
 
 	GDK_SCALE="$_rds_gdk_scale"
 	GDK_DPI_SCALE="$_rds_gdk_dpi_scale"

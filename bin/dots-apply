@@ -64,18 +64,41 @@ link_file() {
 		if [ "$_lf_cur" = "$_lf_src" ]; then
 			return 0
 		fi
+		# Protect foreign symlinks (e.g. NixOS Home Manager /nix/store/*) unless --force
+		case "$_lf_cur" in
+			"${OVERLAY_ROOT%/}/"*)
+				;;
+			*)
+				if [ "$OPT_FORCE" -ne 1 ]; then
+					warn "skipping existing foreign symlink $_lf_dst -> $_lf_cur (use --force to replace)"
+					return 0
+				fi
+				;;
+		esac
 		if [ "$OPT_DRY_RUN" -eq 1 ]; then
 			log "[dry-run] relink $_lf_dst -> $_lf_src"
 			return 0
 		fi
 		rm -f "$_lf_dst"
 	elif [ -e "$_lf_dst" ]; then
-		if [ "$OPT_FORCE" -eq 1 ]; then
+		if [ -d "$_lf_dst" ]; then
+			if [ "$OPT_FORCE" -ne 1 ]; then
+				warn "skipping existing directory $_lf_dst (use --force to back up and replace)"
+				return 0
+			fi
+			_lf_bak="${_lf_dst}.bak.$(date '+%Y%m%d%H%M%S')"
+			if [ "$OPT_DRY_RUN" -eq 1 ]; then
+				log "[dry-run] backup directory $_lf_dst -> $_lf_bak and link -> $_lf_src"
+				return 0
+			fi
+			mv "$_lf_dst" "$_lf_bak"
+			warn "backed up existing directory $_lf_dst to $_lf_bak"
+		elif [ "$OPT_FORCE" -eq 1 ]; then
 			if [ "$OPT_DRY_RUN" -eq 1 ]; then
 				log "[dry-run] replace $_lf_dst -> $_lf_src"
 				return 0
 			fi
-			rm -rf "$_lf_dst"
+			rm -f "$_lf_dst"
 		else
 			warn "skipping existing non-symlink $_lf_dst (use --force to replace)"
 			return 0
@@ -106,7 +129,18 @@ main() {
 	done
 
 	_os="$(resolve_overlay_os)"
-	_src_dir="$OVERLAY_ROOT/$_os"
+	case "$_os" in
+		""|*/*|*..*|*[!A-Za-z0-9._-]*)
+			die "invalid OS overlay name: '$_os'"
+			;;
+	esac
+
+	if [ -d "$OVERLAY_ROOT" ]; then
+		OVERLAY_ROOT="$(CDPATH= cd -- "$OVERLAY_ROOT" && pwd -P)"
+	else
+		OVERLAY_ROOT="${OVERLAY_ROOT%/}"
+	fi
+	_src_dir="${OVERLAY_ROOT%/}/$_os"
 
 	if [ ! -d "$_src_dir" ]; then
 		log "no overlay directory for '$_os' ($_src_dir); nothing to deploy"
@@ -115,9 +149,9 @@ main() {
 
 	log "deploying platform overlay: $_os ($_src_dir)"
 	find "$_src_dir" \( -type f -o -type l \) -print | sort | while IFS= read -r _src; do
-		_rel="${_src#$_src_dir/}"
-		[ -n "$_rel" ] || continue
-		_dst="$TARGET_HOME/$_rel"
+		_rel="${_src#"$_src_dir/"}"
+		[ -n "$_rel" ] && [ "$_rel" != "$_src" ] || continue
+		_dst="${TARGET_HOME%/}/$_rel"
 		link_file "$_src" "$_dst"
 	done
 }

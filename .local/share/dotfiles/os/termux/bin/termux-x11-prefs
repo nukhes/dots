@@ -51,7 +51,10 @@ cleanup_workdir() {
         rm -rf "$WORK_DIR"
     fi
 }
-trap cleanup_workdir EXIT INT TERM HUP
+trap cleanup_workdir EXIT
+trap 'cleanup_workdir; trap - INT; kill -INT $$' INT
+trap 'cleanup_workdir; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup_workdir; trap - HUP; kill -HUP $$' HUP
 
 die() {
     printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
@@ -175,7 +178,12 @@ build_desired() {
             k = substr($0, 1, pos - 1)
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
             v = substr($0, pos + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
             if (k == "") next
+            if (index(v, ":") > 0) {
+                printf "termux-x11-prefs: value for \"%s\" contains \":\", which termux-x11-preference truncates: %s\n", k, v > "/dev/stderr"
+                exit 2
+            }
             if (!(k in seen)) {
                 seen[k] = 1
                 order[++n] = k
@@ -188,7 +196,7 @@ build_desired() {
                 printf "%s=%s\n", k, val[k]
             }
         }
-    ' "$@" >"$_bd_out"
+    ' "$@" >"$_bd_out" || exit 1
 
     printf '%s\n' "$_bd_out"
 }
@@ -197,7 +205,7 @@ fetch_live() {
     init_workdir
     _fl_out="$WORK_DIR/live.raw"
     command -v termux-x11-preference >/dev/null 2>&1 || return 127
-    if ! run_with_timeout 6 termux-x11-preference list >"$_fl_out" 2>/dev/null; then
+    if ! run_with_timeout 12 termux-x11-preference list >"$_fl_out" 2>/dev/null; then
         return 1
     fi
     [ -s "$_fl_out" ] || return 1
@@ -205,10 +213,7 @@ fetch_live() {
 }
 
 # Compute diff between live.raw (if non-empty) and desired.kv.
-# Outputs:
-#   $WORK_DIR/changes.pairs  -> alternating lines: key\nvalue\n (safe for any chars)
-#   $WORK_DIR/changes.report -> human-readable diff lines
-#   prints change count on stdout
+# Uses FILENAME == live_file (not FNR == NR) so a 0-byte live file works properly!
 compute_diff() {
     _cd_live="$1"
     _cd_desired="$2"
@@ -220,8 +225,8 @@ compute_diff() {
     : >"$_cd_pairs"
     : >"$_cd_report"
 
-    awk -v force="$_cd_force" -v pairs_file="$_cd_pairs" -v report_file="$_cd_report" '
-        FNR == NR {
+    awk -v live_file="$_cd_live" -v force="$_cd_force" -v pairs_file="$_cd_pairs" -v report_file="$_cd_report" '
+        FILENAME == live_file {
             sub(/\r$/, "")
             if (length($0) >= 5 && substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") {
                 pos = index($0, "\"=\"")
@@ -370,9 +375,9 @@ cmd_apply() {
         printf '%s: failed to apply preferences for profile "%s":\n%s\n' "$SCRIPT_NAME" "$_ca_profile" "$_ca_out" >&2
         return 1
     fi
-    # termux-x11-preference may exit 0 while printing "unrecognised option" / "can not be set"
+    # termux-x11-preference may exit 0 while printing rejection messages
     case "$_ca_out" in
-        *"unrecognised option"*|*"can not be set"*)
+        *"unrecognised option"*|*"can not be set"*|*"failed to parse integer"*|*"Unexpected result"*)
             printf '%s: termux-x11-preference rejected one or more keys for profile "%s":\n%s\n' \
                 "$SCRIPT_NAME" "$_ca_profile" "$_ca_out" >&2
             return 1

@@ -2,8 +2,8 @@
 # dwm-session: Unified POSIX X11 desktop session runner for dwm.
 #
 # Shared by both ~/.xinitrc (Linux, Alpine, NixOS, BSD) and termux-dwm.sh
-# (Termux:X11). Manages resources, keyring, optional audio/clipboard daemons,
-# status bar, and deterministic teardown on exit (zero orphaned daemons).
+# (Termux:X11). Manages HiDPI scaling, resources, keyring, optional audio and
+# clipboard daemons, status bar, and fast reverse-order parallel teardown.
 
 set -u
 
@@ -15,6 +15,7 @@ fi
 
 HOST_OS="linux"
 command -v dots_detect_os >/dev/null 2>&1 && HOST_OS="$(dots_detect_os)"
+RT_DIR="${XDG_RUNTIME_DIR:-}"
 
 export XDG_SESSION_TYPE="x11"
 export XDG_CURRENT_DESKTOP="dwm"
@@ -23,15 +24,14 @@ export TERMINAL="${TERMINAL:-st}"
 export EDITOR="${EDITOR:-nvim}"
 export VISUAL="${VISUAL:-nvim}"
 export _JAVA_AWT_WM_NONREPARENTING="1"
-export GTK_THEME="${GTK_THEME:-Adwaita-dark}"
 export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
 
-# Tracked background child PIDs started by this session
+# Tracked background child PIDs in reverse startup order (prepend so newest stops first)
 CHILD_PIDS=""
 CLEANED=0
 
 track_pid() {
-	[ -n "${1:-}" ] && CHILD_PIDS="${CHILD_PIDS:+$CHILD_PIDS }$1"
+	[ -n "${1:-}" ] && CHILD_PIDS="$1${CHILD_PIDS:+ $CHILD_PIDS}"
 }
 
 sleep_short() {
@@ -42,18 +42,40 @@ sleep_short() {
 	fi
 }
 
-terminate_pid() {
-	_tp_pid="$1"
-	[ -n "$_tp_pid" ] || return 0
-	kill -0 "$_tp_pid" 2>/dev/null || return 0
-	kill -TERM "$_tp_pid" 2>/dev/null || :
-	_tp_i=0
-	while [ "$_tp_i" -lt 15 ]; do
-		kill -0 "$_tp_pid" 2>/dev/null || return 0
-		sleep_short 0.1
-		_tp_i=$((_tp_i + 1))
-	done
-	kill -KILL "$_tp_pid" 2>/dev/null || :
+# Portable user-scoped process check (works with procps pgrep, BusyBox pgrep, BSD ps)
+user_proc_running() {
+	_upr_name="$1"
+	_upr_uid="$(id -u 2>/dev/null || printf '0')"
+	if command -v pgrep >/dev/null 2>&1; then
+		_upr_rc=0
+		pgrep -u "$_upr_uid" -x "$_upr_name" >/dev/null 2>&1 || _upr_rc=$?
+		if [ "$_upr_rc" -eq 0 ]; then
+			return 0
+		elif [ "$_upr_rc" -eq 1 ]; then
+			return 1
+		fi
+		# BusyBox pgrep returns >=2 on unsupported -u; fall back to ps
+	fi
+	ps -eo uid=,comm= 2>/dev/null | awk -v u="$_upr_uid" -v n="$_upr_name" '$1 == u && $2 == n { found=1; exit } END { exit !found }'
+}
+
+# Non-blocking AF_UNIX liveness check (catches dead/stale sockets)
+unix_socket_live() {
+	_usl_sock="$1"
+	[ -S "$_usl_sock" ] || return 1
+	if command -v python3 >/dev/null 2>&1; then
+		python3 - "$_usl_sock" >/dev/null 2>&1 <<'PYEOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    s.connect(sys.argv[1])
+finally:
+    s.close()
+PYEOF
+		return $?
+	fi
+	return 0
 }
 
 cleanup() {
@@ -62,16 +84,36 @@ cleanup() {
 	trap - EXIT
 	trap '' INT TERM HUP
 
+	# Send SIGTERM to all tracked children in reverse startup order (parallel grace)
 	for _cp in $CHILD_PIDS; do
-		terminate_pid "$_cp"
+		kill -TERM "$_cp" 2>/dev/null || :
 	done
 
-	_disp_num="${DISPLAY#*:}"
+	_ci=0
+	while [ "$_ci" -lt 15 ]; do
+		_alive=0
+		for _cp in $CHILD_PIDS; do
+			if kill -0 "$_cp" 2>/dev/null; then
+				_alive=1
+				break
+			fi
+		done
+		[ "$_alive" -eq 0 ] && break
+		sleep_short 0.1
+		_ci=$((_ci + 1))
+	done
+
+	for _cp in $CHILD_PIDS; do
+		kill -0 "$_cp" 2>/dev/null && kill -KILL "$_cp" 2>/dev/null || :
+	done
+
+	_disp_raw="${DISPLAY:-}"
+	_disp_num="${_disp_raw#*:}"
 	_disp_num="${_disp_num%%.*}"
-	if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-		rm -f "$XDG_RUNTIME_DIR/keyring/control" 2>/dev/null || :
+	if [ -n "$RT_DIR" ]; then
+		rm -f "$RT_DIR/keyring/control" 2>/dev/null || :
 		if [ "${DWM_START_CLIP_DAEMON:-0}" = "1" ] && [ -n "$_disp_num" ]; then
-			rm -f "$XDG_RUNTIME_DIR/termux-clip-${_disp_num}.sock" 2>/dev/null || :
+			rm -f "$RT_DIR/termux-clip-${_disp_num}.sock" 2>/dev/null || :
 		fi
 	fi
 }
@@ -103,27 +145,38 @@ load_xresources() {
 start_desktop_audio_if_needed() {
 	# Termux manages PulseAudio in termux-dwm.sh; systemd/NixOS manages PipeWire via user units.
 	[ "$HOST_OS" = "termux" ] && return 0
+	[ -n "$RT_DIR" ] || return 0
 	command -v pipewire >/dev/null 2>&1 || return 0
-	[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && return 0
-	if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x pipewire >/dev/null 2>&1; then
+
+	if unix_socket_live "$RT_DIR/pipewire-0" || user_proc_running pipewire; then
 		return 0
 	fi
+	# Remove stale pipewire-0 socket left by a prior crash
+	[ -S "$RT_DIR/pipewire-0" ] && rm -f "$RT_DIR/pipewire-0" 2>/dev/null || :
 
 	pipewire >/dev/null 2>&1 </dev/null &
-	track_pid "$!"
+	_pw_pid=$!
+	track_pid "$_pw_pid"
 
+	_pw_ready=0
 	_pw_i=0
 	while [ "$_pw_i" -lt 30 ]; do
-		[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+		if [ -S "$RT_DIR/pipewire-0" ] && kill -0 "$_pw_pid" 2>/dev/null; then
+			_pw_ready=1
+			break
+		fi
+		kill -0 "$_pw_pid" 2>/dev/null || break
 		sleep_short 0.1
 		_pw_i=$((_pw_i + 1))
 	done
 
-	if command -v pipewire-pulse >/dev/null 2>&1; then
+	[ "$_pw_ready" -eq 1 ] || return 0
+
+	if command -v pipewire-pulse >/dev/null 2>&1 && ! user_proc_running pipewire-pulse; then
 		pipewire-pulse >/dev/null 2>&1 </dev/null &
 		track_pid "$!"
 	fi
-	if command -v wireplumber >/dev/null 2>&1; then
+	if command -v wireplumber >/dev/null 2>&1 && ! user_proc_running wireplumber; then
 		wireplumber >/dev/null 2>&1 </dev/null &
 		track_pid "$!"
 	fi
@@ -133,6 +186,14 @@ start_desktop_audio_if_needed() {
 if [ -r "$HOME/.xprofile" ]; then
 	# shellcheck disable=SC1091
 	. "$HOME/.xprofile"
+fi
+
+# Resolve and export HiDPI scaling for non-Termux desktops as well (when not pre-set)
+if [ -z "${DWM_EFFECTIVE_DPI:-}" ] && command -v dots_resolve_display_scaling >/dev/null 2>&1; then
+	dots_resolve_display_scaling
+	export GDK_SCALE GDK_DPI_SCALE QT_ENABLE_HIGHDPI_SCALING \
+	       QT_AUTO_SCREEN_SCALE_FACTOR QT_SCALE_FACTOR QT_FONT_DPI \
+	       XCURSOR_SIZE DWM_EFFECTIVE_SCALE DWM_EFFECTIVE_DPI
 fi
 
 load_xresources
@@ -147,7 +208,7 @@ start_desktop_audio_if_needed
 
 # Removable media automounter (desktop Linux/BSD)
 if [ "$HOST_OS" != "termux" ] && command -v udiskie >/dev/null 2>&1; then
-	if ! (command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1); then
+	if ! user_proc_running udiskie; then
 		udiskie --no-tray >/dev/null 2>&1 </dev/null &
 		track_pid "$!"
 	fi
@@ -155,9 +216,9 @@ fi
 
 # Secret service keyring (when D-Bus session bus is active)
 if [ "${DWM_START_KEYRING:-true}" = "true" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && \
-   command -v gnome-keyring-daemon >/dev/null 2>&1; then
-	rm -f "$XDG_RUNTIME_DIR/keyring/control"
-	export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
+   [ -n "$RT_DIR" ] && command -v gnome-keyring-daemon >/dev/null 2>&1; then
+	rm -f "$RT_DIR/keyring/control"
+	export GNOME_KEYRING_CONTROL="$RT_DIR/keyring"
 	gnome-keyring-daemon --replace --foreground --components=secrets >/dev/null 2>&1 </dev/null &
 	track_pid "$!"
 fi
@@ -174,24 +235,29 @@ if [ "$DWM_START_CLIP_DAEMON" = "1" ] && [ -x "$_clip_bin" ] && command -v pytho
 	track_pid "$!"
 fi
 
-# Status bar (slstatus or fallback xsetroot loop)
+# Status bar (slstatus or fallback xsetroot loop with clean signal exit)
 _sl_bin="${SLSTATUS_BIN:-$(command -v slstatus 2>/dev/null || printf '%s\n' "$HOME/.local/bin/slstatus")}"
 if [ -x "$_sl_bin" ]; then
 	(cd "$HOME" && exec "$_sl_bin") >/dev/null 2>&1 </dev/null &
 	track_pid "$!"
 elif command -v xsetroot >/dev/null 2>&1; then
 	(
+		_xsp=""
+		trap '[ -n "$_xsp" ] && kill "$_xsp" 2>/dev/null || :; exit 0' TERM INT HUP
 		while :; do
 			xsetroot -name "$(date '+%Y-%m-%d %H:%M')" 2>/dev/null || exit 0
-			sleep 30
+			sleep 30 &
+			_xsp=$!
+			wait "$_xsp" || exit 0
+			_xsp=""
 		done
 	) >/dev/null 2>&1 </dev/null &
 	track_pid "$!"
 fi
 
-# Optional user autostart hook
+# Single canonical user autostart hook (~/.config/dwm/autostart.sh)
 if [ -x "${XDG_CONFIG_HOME:-$HOME/.config}/dwm/autostart.sh" ]; then
-	"${XDG_CONFIG_HOME:-$HOME/.config}/dwm/autostart.sh" &
+	"${XDG_CONFIG_HOME:-$HOME/.config}/dwm/autostart.sh" </dev/null &
 fi
 
 # Run dwm as foreground child (not exec) so EXIT trap cleans all daemons reliably

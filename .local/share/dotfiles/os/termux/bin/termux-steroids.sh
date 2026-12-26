@@ -1,44 +1,82 @@
 #!/bin/sh
-# termux-steroids.sh: Root-only Android/Termux performance tuning (use with tsu).
-# Strictly guarded to Android/Termux so it cannot mutate sysctls on Linux/BSD hosts.
+# termux-steroids.sh: Reversible, safe root-only Android/Termux tuning helper.
+# Strictly guarded to Android/Termux. Never disables thermal throttling,
+# never clobbers global activity_manager_constants, never enables cached-app
+# freezing, and never kills Termux:X11 or disables zRAM swap.
 
 set -eu
 
 if [ ! -e /system/bin/getprop ] && [ -z "${TERMUX_VERSION:-}" ] && [ ! -d /data/data/com.termux/files/usr ]; then
-	printf 'termux-steroids: Android/Termux environment not detected; refusing to modify host kernel parameters\n' >&2
+	printf 'termux-steroids: Android/Termux environment not detected; refusing to run\n' >&2
 	exit 1
+fi
+
+usage() {
+	cat <<'EOF'
+Usage: termux-steroids.sh [--apply | --reset | --status | -h | --help]
+
+Safe, reversible root-only Android/Termux tuning helper (run via tsu).
+  --apply   Apply conservative, reversible I/O, VM, and TCP tuning (default)
+  --reset   Restore conservative defaults (schedutil governor, deviceidle enable)
+  --status  Print current governor, TCP congestion control, and VM values
+EOF
+}
+
+ACTION="apply"
+case "${1:-}" in
+	""|--apply) ACTION="apply" ;;
+	--reset)    ACTION="reset" ;;
+	--status)   ACTION="status" ;;
+	-h|--help)  usage; exit 0 ;;
+	*)          printf 'termux-steroids: unknown option: %s\n' "$1" >&2; exit 2 ;;
+esac
+
+if [ "$ACTION" = "status" ]; then
+	for _p in /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor \
+	          /proc/sys/vm/swappiness \
+	          /proc/sys/vm/vfs_cache_pressure \
+	          /proc/sys/net/ipv4/tcp_congestion_control; do
+		[ -r "$_p" ] && printf '%s = %s\n' "$_p" "$(cat "$_p" 2>/dev/null || printf unreadable)"
+	done
+	exit 0
 fi
 
 [ "$(id -u)" -eq 0 ] || { printf 'termux-steroids: must run as root (use tsu)\n' >&2; exit 1; }
 
-w() { [ -w "$2" ] && printf '%s\n' "$1" > "$2" 2>/dev/null || :; }
+w() {
+	if [ ! -w "$2" ]; then
+		printf 'termux-steroids: skip (not writable): %s\n' "$2" >&2
+		return 0
+	fi
+	if ! printf '%s\n' "$1" > "$2" 2>/dev/null; then
+		printf 'termux-steroids: warn: failed writing "%s" -> %s\n' "$1" "$2" >&2
+	fi
+}
 
-command -v pm >/dev/null 2>&1 && { pm trim-caches 4G || :; }
-command -v am >/dev/null 2>&1 && { am kill-all || :; }
+if [ "$ACTION" = "reset" ]; then
+	for cpu in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+		[ -e "$cpu" ] && w "schedutil" "$cpu"
+	done
+	command -v cmd >/dev/null 2>&1 && { cmd thermalservice reset >/dev/null 2>&1 || :; }
+	command -v dumpsys >/dev/null 2>&1 && { dumpsys deviceidle enable >/dev/null 2>&1 || :; }
+	w "60" /proc/sys/vm/swappiness
+	w "100" /proc/sys/vm/vfs_cache_pressure
+	exit 0
+fi
 
-for cpu in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-	w "performance" "$cpu"
-done
-
-for block in /sys/block/*/queue/scheduler; do
-	[ -w "$block" ] || continue
-	printf 'none\n' > "$block" 2>/dev/null || printf 'noop\n' > "$block" 2>/dev/null || :
-done
+# Safe apply mode: leave thermal throttling & Android ActivityManager intact
+command -v pm >/dev/null 2>&1 && { pm trim-caches 1G >/dev/null 2>&1 || :; }
 
 for iostats in /sys/block/*/queue/iostats; do
-	w "0" "$iostats"
+	[ -e "$iostats" ] && w "0" "$iostats"
 done
 
-w "0" /proc/sys/vm/swappiness
 w "10" /proc/sys/vm/stat_interval
 w "100" /proc/sys/vm/vfs_cache_pressure
-w "8192" /proc/sys/vm/min_free_kbytes
-w "3" /proc/sys/vm/drop_caches
-w "bbr" /proc/sys/net/ipv4/tcp_congestion_control
-
-command -v dumpsys >/dev/null 2>&1 && { dumpsys deviceidle disable || :; }
-command -v cmd >/dev/null 2>&1 && { cmd thermalservice override-status 0 || :; }
-if command -v settings >/dev/null 2>&1; then
-	settings put global cached_apps_freezer enabled || :
-	settings put global activity_manager_constants max_cached_processes=0 || :
+if [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] && \
+   grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+	w "bbr" /proc/sys/net/ipv4/tcp_congestion_control
 fi
+
+sync
+w "1" /proc/sys/vm/drop_caches
