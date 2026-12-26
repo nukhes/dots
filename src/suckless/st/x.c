@@ -820,6 +820,9 @@ xloadcols(void)
 		}
 
 	dc.col[defaultbg].color.alpha = (unsigned short)(0xffff * alpha);
+	dc.col[defaultbg].color.red   = (unsigned short)(dc.col[defaultbg].color.red * alpha);
+	dc.col[defaultbg].color.green = (unsigned short)(dc.col[defaultbg].color.green * alpha);
+	dc.col[defaultbg].color.blue  = (unsigned short)(dc.col[defaultbg].color.blue * alpha);
 	dc.col[defaultbg].pixel &= 0x00FFFFFF;
 	dc.col[defaultbg].pixel |= (unsigned char)(0xff * alpha) << 24;
 	loaded = 1;
@@ -854,6 +857,9 @@ xsetcolorname(int x, const char *name)
 
 	if (x == defaultbg) {
 		dc.col[defaultbg].color.alpha = (unsigned short)(0xffff * alpha);
+		dc.col[defaultbg].color.red   = (unsigned short)(dc.col[defaultbg].color.red * alpha);
+		dc.col[defaultbg].color.green = (unsigned short)(dc.col[defaultbg].color.green * alpha);
+		dc.col[defaultbg].color.blue  = (unsigned short)(dc.col[defaultbg].color.blue * alpha);
 		dc.col[defaultbg].pixel &= 0x00FFFFFF;
 		dc.col[defaultbg].pixel |= (unsigned char)(0xff * alpha) << 24;
 	}
@@ -1525,6 +1531,14 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 	r.width = width;
 	XftDrawSetClipRectangles(xw.draw, winx, winy, &r, 1);
 
+	/* Render the glyphs (keep foreground opaque even if swapped from alpha defaultbg). */
+	Color fg_opaque;
+	if (fg->color.alpha != 0xffff) {
+		fg_opaque = *fg;
+		fg_opaque.color.alpha = 0xffff;
+		fg = &fg_opaque;
+	}
+
 	if (base.mode & ATTR_BOXDRAW) {
 		drawboxes(winx, winy, width / len, win.ch, fg, bg, specs, len);
 	} else {
@@ -1739,8 +1753,8 @@ xximspot(int x, int y)
 	if (xw.ime.xic == NULL)
 		return;
 
-	xw.ime.spot.x = borderpx + x * win.cw;
-	xw.ime.spot.y = borderpx + (y + 1) * win.ch;
+	xw.ime.spot.x = win.hborderpx + x * win.cw;
+	xw.ime.spot.y = win.vborderpx + (y + 1) * win.ch;
 
 	XSetICValues(xw.ime.xic, XNPreeditAttributes, xw.ime.spotlist, NULL);
 }

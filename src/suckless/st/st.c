@@ -1077,6 +1077,9 @@ kscrolldown(const Arg* a)
 {
 	int n = a->i;
 
+	if (IS_SET(MODE_ALTSCREEN))
+		return;
+
 	if (n < 0)
 		n = term.row + n;
 
@@ -1095,10 +1098,16 @@ kscrollup(const Arg* a)
 {
 	int n = a->i;
 
+	if (IS_SET(MODE_ALTSCREEN))
+		return;
+
 	if (n < 0)
 		n = term.row + n;
 
-	if (term.scr <= HISTSIZE-n) {
+	if (n > HISTSIZE - term.scr)
+		n = HISTSIZE - term.scr;
+
+	if (n > 0) {
 		term.scr += n;
 		selscroll(0, n);
 		tfulldirt();
@@ -1113,7 +1122,7 @@ tscrolldown(int orig, int n, int copyhist)
 
 	LIMIT(n, 0, term.bot-orig+1);
 
-	if (copyhist) {
+	if (copyhist && !IS_SET(MODE_ALTSCREEN)) {
 		term.histi = (term.histi - 1 + HISTSIZE) % HISTSIZE;
 		temp = term.hist[term.histi];
 		term.hist[term.histi] = term.line[term.bot];
@@ -1793,6 +1802,16 @@ csihandle(void)
 		case 2: /* all */
 			tclearregion(0, 0, term.col-1, term.row-1);
 			break;
+		case 3: /* erase scrollback (ED 3) */
+			for (int hi = 0; hi < HISTSIZE; hi++) {
+				for (int hj = 0; hj < term.col; hj++) {
+					term.hist[hi][hj] = term.c.attr;
+					term.hist[hi][hj].u = ' ';
+				}
+			}
+			term.scr = 0;
+			tfulldirt();
+			break;
 		default:
 			goto unknown;
 		}
@@ -1852,6 +1871,8 @@ csihandle(void)
 		tsetmode(csiescseq.priv, 1, csiescseq.arg, csiescseq.narg);
 		break;
 	case 'm': /* SGR -- Terminal attribute (color) */
+		if (csiescseq.priv)
+			break; /* ignore xterm modifyOtherKeys (CSI > 4 ; 2 m) cleanly */
 		tsetattr(csiescseq.arg, csiescseq.narg);
 		break;
 	case 'n': /* DSR -- Device Status Report */
@@ -1883,11 +1904,26 @@ csihandle(void)
 		break;
 	case 'u': /* DECRC -- Restore cursor position (ANSI.SYS) */
 		if (csiescseq.priv) {
-			goto unknown;
+			/* ignore Kitty keyboard protocol queries/modes (CSI ?/>/=/< u) cleanly */
+			break;
 		} else {
 			tcursor(CURSOR_LOAD);
 		}
 		break;
+	case 'W': /* DECST8C -- reset tab stops to every 8 columns (CSI ? 5 W) */
+		if (csiescseq.priv && csiescseq.arg[0] == 5) {
+			memset(term.tabs, 0, term.col * sizeof(*term.tabs));
+			for (int ti = tabspaces; ti < term.col; ti += tabspaces)
+				term.tabs[ti] = 1;
+			break;
+		}
+		goto unknown;
+	case 't': /* XTWINOPS -- ignore window title stack push/pop cleanly */
+		break;
+	case '$': /* DECRQM -- ignore private mode status queries (CSI ? N $ p) cleanly */
+		if (csiescseq.mode[1] == 'p')
+			break;
+		goto unknown;
 	case ' ':
 		switch (csiescseq.mode[1]) {
 		case 'q': /* DECSCUSR -- Set Cursor Style */
@@ -1987,6 +2023,8 @@ strhandle(void)
 		case 2:
 			if (narg > 1)
 				xsettitle(strescseq.args[1]);
+			return;
+		case 8: /* OSC 8 hyperlinks -- ignore cleanly without flooding stderr */
 			return;
 		case 52: /* manipulate selection data */
 			if (narg > 2 && allowwindowops) {
@@ -2712,6 +2750,7 @@ tresize(int col, int row)
 	/* update terminal size */
 	term.col = col;
 	term.row = row;
+	term.scr = 0;
 	/* reset scrolling region */
 	tsetscroll(0, row-1);
 	/* make use of the LIMIT in tmoveto */

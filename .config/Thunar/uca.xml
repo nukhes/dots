@@ -5,7 +5,7 @@
 	<name>Open Terminal Here</name>
 	<submenu></submenu>
 	<unique-id>1798218853953821-1</unique-id>
-	<command>st -e sh -c 'cd "$1" &amp;&amp; exec "${SHELL:-/bin/sh}"' sh %f</command>
+	<command>st -e sh -c 'cd "$1" &amp;&amp; exec "${SHELL:-sh}"' sh %f</command>
 	<description>Open st terminal in the selected directory</description>
 	<range></range>
 	<patterns>*</patterns>

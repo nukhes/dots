@@ -11,7 +11,6 @@ application/xhtml+xml=chromium.desktop
 application/pdf=org.pwmt.zathura-pdf-mupdf.desktop
 application/oxps=org.pwmt.zathura-pdf-mupdf.desktop
 application/epub+zip=org.pwmt.zathura-pdf-mupdf.desktop
-image/vnd.djvu=org.pwmt.zathura-pdf-mupdf.desktop
 
 # File Manager
 inode/directory=thunar.desktop
@@ -20,7 +19,7 @@ inode/directory=thunar.desktop
 image/png=org.xfce.ristretto.desktop
 image/jpeg=org.xfce.ristretto.desktop
 image/gif=org.xfce.ristretto.desktop
-image/webp=org.xfce.ristretto.desktop
+image/webp=chromium.desktop
 image/bmp=org.xfce.ristretto.desktop
 image/tiff=org.xfce.ristretto.desktop
 image/svg+xml=org.xfce.ristretto.desktop

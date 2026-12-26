@@ -704,7 +704,7 @@ setup(void)
 		if (centered) {
 			mw = MIN(MAX(max_textw() + promptw, min_width), wa.width);
 			x = (wa.width  - mw) / 2;
-			y = (wa.height - mh) / 2;
+			y = (wa.height - mh) / menu_height_ratio;
 		} else {
 			x = 0;
 			y = topbar ? 0 : wa.height - mh;
@@ -752,8 +752,9 @@ setup(void)
 static void
 usage(void)
 {
-	die("usage: dmenu [-bfiv] [-l lines] [-h height] [-p prompt] [-fn font] [-m monitor]\n"
-	    "             [-nb color] [-nf color] [-sb color] [-sf color] [-w windowid]");
+	die("usage: dmenu [-bcfiv] [-l lines] [-h height] [-bw width] [-p prompt] [-fn font]\n"
+	    "             [-m monitor] [-nb color] [-nf color] [-sb color] [-sf color]\n"
+	    "             [-ob color] [-of color] [-w windowid]");
 }
 
 int
@@ -771,8 +772,8 @@ main(int argc, char *argv[])
 			topbar = 0;
 		else if (!strcmp(argv[i], "-f"))   /* grabs keyboard before reading stdin */
 			fast = 1;
-		else if (!strcmp(argv[i], "-c"))   /* centers dmenu on screen */
-			centered = 1;
+		else if (!strcmp(argv[i], "-c"))   /* toggles centered mode */
+			centered = !centered;
 		else if (!strcmp(argv[i], "-i")) { /* case-insensitive item matching */
 			fstrncmp = strncasecmp;
 			fstrstr = cistrstr;

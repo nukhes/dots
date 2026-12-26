@@ -7,4 +7,4 @@ Exec=zathura %U
 Icon=org.pwmt.zathura
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;application/oxps;application/epub+zip;application/x-fictionbook;application/x-mobipocket-ebook;image/vnd.djvu;
+MimeType=application/pdf;application/oxps;application/epub+zip;application/x-fictionbook;application/x-mobipocket-ebook;

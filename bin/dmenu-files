@@ -97,16 +97,13 @@ list_files() {
     [ -d "$SEARCH_ROOT" ] || die "search root does not exist: $SEARCH_ROOT"
 
     if command -v fd >/dev/null 2>&1; then
-        # --no-ignore keeps project/gitignored files visible while default
-        # behavior (without --hidden) skips all dot-prefixed folders & files.
         (
-            cd "$SEARCH_ROOT" || exit 1
+            cd -- "$SEARCH_ROOT" || exit 1
             fd --type f --no-ignore --color=never . 2>/dev/null | sed 's|^\./||' | sort
         )
     else
-        # Strictly POSIX find: prune every dot-prefixed entry other than '.'
         (
-            cd "$SEARCH_ROOT" || exit 1
+            cd -- "$SEARCH_ROOT" || exit 1
             find . \( -name '.*' ! -name '.' -prune \) -o -type f -print 2>/dev/null \
                 | sed 's|^\./||' \
                 | sort
@@ -155,9 +152,26 @@ main() {
             --check-deps)
                 OPT_MODE="check-deps"
                 ;;
-            -h|--help)
+            --help)
                 usage
                 exit 0
+                ;;
+            -h)
+                # Forward `-h <pixels>` to dmenu lineheight patch when followed by an integer;
+                # otherwise show help.
+                if [ "$_idx" -lt "$_argc" ]; then
+                    case "$1" in
+                        *[!0-9]*|"") usage; exit 0 ;;
+                        *)
+                            set -- "$@" "$_arg" "$1"
+                            shift
+                            _idx=$((_idx + 1))
+                            ;;
+                    esac
+                else
+                    usage
+                    exit 0
+                fi
                 ;;
             --)
                 while [ "$_idx" -lt "$_argc" ]; do
@@ -188,7 +202,7 @@ main() {
                 _has_i=1
                 set -- "$@" "$_arg"
                 ;;
-            -m|-fn|-nb|-nf|-sb|-sf|-w)
+            -m|-fn|-nb|-nf|-sb|-sf|-ob|-of|-bw|-w)
                 set -- "$@" "$_arg"
                 if [ "$_idx" -lt "$_argc" ]; then
                     set -- "$@" "$1"
@@ -201,6 +215,12 @@ main() {
                 ;;
         esac
     done
+
+    [ -d "$SEARCH_ROOT" ] || die "search root does not exist: $SEARCH_ROOT"
+    SEARCH_ROOT="$(CDPATH= cd -- "$SEARCH_ROOT" && pwd -P)"
+    case "$DMENU_LINES" in
+        *[!0-9]*|"") die "--lines must be a positive integer: $DMENU_LINES" ;;
+    esac
 
     case "$OPT_MODE" in
         check-deps)
@@ -238,7 +258,7 @@ main() {
     fi
 
     _opener="$(resolve_opener)" || die "no file opener found (install xdg-utils for xdg-open)"
-    exec "$_opener" "$_target"
+    exec "$_opener" -- "$_target"
 }
 
 main "$@"

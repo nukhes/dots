@@ -31,7 +31,10 @@ cleanup_workdir() {
         rm -rf "$WORK_DIR"
     fi
 }
-trap cleanup_workdir EXIT INT TERM HUP
+trap cleanup_workdir EXIT
+trap 'cleanup_workdir; trap - INT; kill -INT $$' INT
+trap 'cleanup_workdir; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup_workdir; trap - HUP; kill -HUP $$' HUP
 
 log() {
     printf '\033[1;32m==>\033[0m %s\n' "$1"
@@ -223,14 +226,34 @@ find_lib_dir() {
 }
 
 dedup_flags() {
-    # Preserve flag order while removing exact duplicate tokens
+    # Preserve paired compiler/linker flags (-isystem, -framework, -Xlinker, -I, -L)
+    # while deduplicating single-token -I*/-L*/-l*/-D* flags.
     _df_out=""
+    _df_pair=0
+    set -f
     for _df_tok in $1; do
-        case " $_df_out " in
-            *" $_df_tok "*) ;;
-            *) _df_out="${_df_out:+$_df_out }$_df_tok" ;;
+        if [ "$_df_pair" -eq 1 ]; then
+            _df_out="${_df_out:+$_df_out }$_df_tok"
+            _df_pair=0
+            continue
+        fi
+        case "$_df_tok" in
+            -isystem|-framework|-Xlinker|-I|-L|-Wl,-rpath)
+                _df_out="${_df_out:+$_df_out }$_df_tok"
+                _df_pair=1
+                ;;
+            -I*|-L*|-l*|-D*)
+                case " $_df_out " in
+                    *" $_df_tok "*) ;;
+                    *) _df_out="${_df_out:+$_df_out }$_df_tok" ;;
+                esac
+                ;;
+            *)
+                _df_out="${_df_out:+$_df_out }$_df_tok"
+                ;;
         esac
     done
+    set +f
     printf '%s\n' "$_df_out"
 }
 
@@ -314,8 +337,8 @@ int main(void) { return 0; }' \
         freebsd)
             probe_cc_lib -lkvm && SLSTATUS_LIBS="$SLSTATUS_LIBS -lkvm"
             if probe_cc_compile '#include <sndio.h>
-int main(void) { return 0; }' "$X11_CFLAGS" "-lsndio"; then
-                SLSTATUS_LIBS="$SLSTATUS_LIBS -lsndio"
+int main(void) { return 0; }' "$X11_CFLAGS -I/usr/local/include" "$X11_LIBS -L/usr/local/lib -lsndio"; then
+                SLSTATUS_LIBS="$SLSTATUS_LIBS -L/usr/local/lib -lsndio"
                 SLSTATUS_EXTRA_CPPFLAGS="-DUSE_SNDIO"
             fi
             ;;
@@ -364,7 +387,7 @@ clean_tool() {
     _ct_tool="$1"
     validate_tool "$_ct_tool"
     log "Cleaning $_ct_tool..."
-    "$BUILD_MAKE" -C "$SRC_ROOT/$_ct_tool" clean >/dev/null 2>&1 || true
+    (cd "$SRC_ROOT/$_ct_tool" && "$BUILD_MAKE" clean) >/dev/null 2>&1 || true
 }
 
 build_tool() {
@@ -378,47 +401,47 @@ build_tool() {
 
     sync_config_if_needed "$_bt_dir"
     # Clean stale objects so switching OS/libc/arch never links mismatched .o files
-    "$BUILD_MAKE" -C "$_bt_dir" clean >/dev/null 2>&1 || true
+    (cd "$_bt_dir" && "$BUILD_MAKE" clean) >/dev/null 2>&1 || true
 
     log "Building $_bt_tool ($BUILD_CC on $HOST_OS)..."
     case "$_bt_tool" in
         dwm|dmenu)
-            "$BUILD_MAKE" -C "$_bt_dir" \
+            (cd "$_bt_dir" && "$BUILD_MAKE" \
                 CC="$BUILD_CC" \
                 INCS="$COMMON_INCS" \
                 LIBS="$DWM_LIBS" \
                 XINERAMAFLAGS="$XIN_CPPFLAGS" \
                 XINERAMALIBS="$XIN_LIBS" \
                 FREETYPELIBS="$XFT_LIBS" \
-                all
+                all)
             ;;
         st)
             _bt_cflags="${CFLAGS:--Os}"
             _bt_cppflags="${CPPFLAGS:-}"
             [ -n "$ST_EXTRA_CPPFLAGS" ] && _bt_cppflags="${_bt_cppflags:+$_bt_cppflags }$ST_EXTRA_CPPFLAGS"
-            "$BUILD_MAKE" -C "$_bt_dir" \
+            (cd "$_bt_dir" && "$BUILD_MAKE" \
                 CC="$BUILD_CC" \
                 INCS="$ST_INCS" \
                 LIBS="$ST_LIBS" \
                 CFLAGS="$_bt_cflags" \
                 CPPFLAGS="$_bt_cppflags" \
-                all
+                all)
             ;;
         slstatus)
             _bt_ver="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*//p' "$_bt_dir/config.mk" | head -n 1)"
-            "$BUILD_MAKE" -C "$_bt_dir" \
+            (cd "$_bt_dir" && "$BUILD_MAKE" \
                 CC="$BUILD_CC" \
                 CPPFLAGS="$X11_CFLAGS -D_DEFAULT_SOURCE $SLSTATUS_EXTRA_CPPFLAGS -DVERSION=\\\"${_bt_ver:-1.1}\\\"" \
                 LDFLAGS="${LDFLAGS:-}" \
                 LDLIBS="$SLSTATUS_LIBS" \
-                all
+                all)
             ;;
         *)
-            "$BUILD_MAKE" -C "$_bt_dir" \
+            (cd "$_bt_dir" && "$BUILD_MAKE" \
                 CC="$BUILD_CC" \
                 INCS="$COMMON_INCS" \
                 LIBS="$DWM_LIBS" \
-                all
+                all)
             ;;
     esac
 }
@@ -459,17 +482,13 @@ install_tool() {
             install_binary "$_it_dir/st" "$_it_bin_dir/st" 0
             if [ "$OPT_NO_TERMINFO" -eq 0 ] && [ -f "$_it_dir/st.info" ] && \
                command -v tic >/dev/null 2>&1; then
-                if [ -n "${TERMINFO:-}" ] && [ -w "$TERMINFO" ]; then
-                    tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
-                        warn "tic failed to install st.info into $TERMINFO"
-                elif [ "$HOST_OS" = "termux-android" ] && [ -w "$SYS_PREFIX/share/terminfo" ]; then
-                    tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
-                        warn "tic failed to install st.info"
-                else
-                    mkdir -p "$HOME/.terminfo"
-                    TERMINFO="$HOME/.terminfo" tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
-                        warn "tic failed to install st.info into $HOME/.terminfo"
-                fi
+                # Always install into user-owned ~/.terminfo (or explicit $TERMINFO)
+                # so system ncurses upgrades never overwrite custom st-256color.
+                _it_ti="${TERMINFO:-$HOME/.terminfo}"
+                mkdir -p "$_it_ti"
+                TERMINFO="$_it_ti" tic -sx "$_it_dir/st.info" >/dev/null 2>&1 || \
+                    TERMINFO="$_it_ti" tic "$_it_dir/st.info" >/dev/null 2>&1 || \
+                    warn "tic failed to install st.info into $_it_ti"
             fi
             ;;
         slstatus)
@@ -479,13 +498,13 @@ install_tool() {
             if [ -x "$_it_dir/$_it_tool" ]; then
                 install_binary "$_it_dir/$_it_tool" "$_it_bin_dir/$_it_tool" 0
             else
-                "$BUILD_MAKE" -C "$_it_dir" PREFIX="$INSTALL_PREFIX" install
+                (cd "$_it_dir" && "$BUILD_MAKE" PREFIX="$INSTALL_PREFIX" install)
             fi
             ;;
     esac
 
     if [ "$OPT_KEEP_BUILD" -eq 0 ]; then
-        "$BUILD_MAKE" -C "$_it_dir" clean >/dev/null 2>&1 || true
+        (cd "$_it_dir" && "$BUILD_MAKE" clean) >/dev/null 2>&1 || true
     fi
 }
 
