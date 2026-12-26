@@ -140,7 +140,8 @@ done
 [ -f "$HOME/.termux/boot/start-sshd" ] && chmod u+x "$HOME/.termux/boot/start-sshd" 2>/dev/null || :
 
 # Opt-in Antigravity CLI install (only on supported glibc Linux / Termux)
-if [ "$OPT_WITH_AGY" = "1" ] && ! command -v agy >/dev/null 2>&1; then
+_agy_cmd="$(command -v agy 2>/dev/null || :)"
+if [ "$OPT_WITH_AGY" = "1" ] && { [ -z "$_agy_cmd" ] || { [ "$_agy_cmd" = "$HOME/bin/agy" ] && [ ! -x "$HOME/.local/bin/agy" ]; }; }; then
 	_is_musl=0
 	if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
 		_is_musl=1

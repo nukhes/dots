@@ -1,0 +1,81 @@
+#!/bin/sh
+# agy: Termux wrapper for Antigravity CLI (~/.local/bin/agy).
+#
+# Root-cause fix for Termux hangs and orphaned D-Bus/keyring daemons:
+# On Android/Termux, agy's CLI uses file-based token storage, but its embedded
+# language server still probes the Freedesktop Secret Service (go-keyring ->
+# godbus). When DBUS_SESSION_BUS_ADDRESS is unset (normal Termux shells outside
+# dwm), godbus auto-launches an orphaned dbus-daemon per invocation, which
+# activates gnome-keyring-daemon --start. On the second run, gnome-keyring
+# detects the still-running daemon on $XDG_RUNTIME_DIR/keyring/control
+# (discover_other_daemon: 1) and exits 0 without registering on the new bus,
+# causing agy startup to hang waiting on org.freedesktop.secrets while leaking
+# another dbus-daemon.
+#
+# Setting DBUS_SESSION_BUS_ADDRESS=disabled: when no session bus is present
+# prevents dbus-launch auto-spawn, eliminates the deadlock, and prevents daemon
+# leaks while keeping ~/.local/bin/agy untouched for the built-in auto-updater.
+
+set -eu
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
+_resolve_path() {
+	if command -v dots_canonical_path >/dev/null 2>&1; then
+		dots_canonical_path "$1"
+	else
+		_rp_dir="$(CDPATH= cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P)" || {
+			printf '%s\n' "$1"
+			return 0
+		}
+		printf '%s/%s\n' "${_rp_dir%/}" "$(basename -- "$1")"
+	fi
+}
+
+SELF_CANON="$(_resolve_path "$0")"
+REAL_AGY=""
+
+if [ -x "$HOME/.local/bin/agy" ]; then
+	_cand_canon="$(_resolve_path "$HOME/.local/bin/agy")"
+	if [ "$_cand_canon" != "$SELF_CANON" ]; then
+		REAL_AGY="$HOME/.local/bin/agy"
+	fi
+fi
+
+if [ -z "$REAL_AGY" ]; then
+	_rest="${PATH:-}"
+	while [ -n "$_rest" ]; do
+		case "$_rest" in
+			*:*)
+				_dir="${_rest%%:*}"
+				_rest="${_rest#*:}"
+				;;
+			*)
+				_dir="$_rest"
+				_rest=""
+				;;
+		esac
+		[ -n "$_dir" ] || continue
+		_cand="${_dir%/}/agy"
+		if [ -x "$_cand" ] && [ ! -d "$_cand" ]; then
+			_cand_canon="$(_resolve_path "$_cand")"
+			if [ "$_cand_canon" != "$SELF_CANON" ]; then
+				REAL_AGY="$_cand"
+				break
+			fi
+		fi
+	done
+fi
+
+if [ -z "$REAL_AGY" ]; then
+	printf 'agy: real binary not found (expected %s/.local/bin/agy)\n' "$HOME" >&2
+	exit 127
+fi
+
+# Prevent godbus from calling dbus-launch when no D-Bus session bus is active.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+	export DBUS_SESSION_BUS_ADDRESS="disabled:"
+fi
+
+exec "$REAL_AGY" "$@"
