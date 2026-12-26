@@ -1,0 +1,204 @@
+#!/bin/sh
+# gpu: POSIX on-demand hardware GPU wrapper (virpipe -> VirGL native GLES -> Mali).
+# On non-Termux Unix (Linux/NixOS/BSD/macOS), executes the command unchanged.
+
+set -eu
+
+if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+	printf 'Usage: gpu <command> [args...]\n' >&2
+	[ $# -eq 0 ] && exit 1
+	exit 0
+fi
+
+[ "$1" = "--" ] && shift
+[ $# -gt 0 ] || { printf 'gpu: missing command\n' >&2; exit 1; }
+
+if [ ! -e /system/bin/getprop ] && [ -z "${TERMUX_VERSION:-}" ] && [ ! -d /data/data/com.termux/files/usr ]; then
+	exec "$@"
+fi
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
+if command -v dots_detect_prefix >/dev/null 2>&1; then
+	SYS_PREFIX="$(dots_detect_prefix)"
+	TMPDIR="$(dots_detect_tmpdir "$SYS_PREFIX")"
+else
+	SYS_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+	TMPDIR="${TMPDIR:-$SYS_PREFIX/tmp}"
+fi
+export TMPDIR
+
+case ":${XDG_DATA_DIRS:-}:" in
+	*":${SYS_PREFIX}/share:"*) ;;
+	"::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
+	*)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
+esac
+
+resolve_vk_icd() {
+	for _cand in "${GPU_VK_ICD:-}" "${DWM_VK_ICD:-}" "${VK_ICD_FILENAMES:-}" "${GPU_STACK_VULKAN_ICD:-}"; do
+		[ -n "$_cand" ] && [ -f "$_cand" ] && { printf '%s\n' "$_cand"; return 0; }
+	done
+	_icd_dir="$SYS_PREFIX/share/vulkan/icd.d"
+	[ -d "$_icd_dir" ] || return 1
+	for _f in "$_icd_dir"/*wrapper*.json "$_icd_dir"/*.json; do
+		[ -f "$_f" ] || continue
+		case "$(basename -- "$_f" | tr '[:upper:]' '[:lower:]')" in
+			lvp_icd*|*swrast*|*swiftshader*|*lavapipe*|*mock*) continue ;;
+			*) printf '%s\n' "$_f"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+VK_ICD="$(resolve_vk_icd || true)"
+if [ -n "$VK_ICD" ]; then
+	export VK_ICD_FILENAMES="$VK_ICD"
+	export VK_DRIVER_FILES="$VK_ICD"
+fi
+
+VIRGL_SOCKET="${GPU_VIRGL_SOCKET:-$TMPDIR/.virgl_test}"
+VIRGL_PID=""
+VIRGL_OWN_PGID=0
+
+virgl_ready() {
+	[ -S "$VIRGL_SOCKET" ] || return 1
+	if command -v pgrep >/dev/null 2>&1; then
+		pgrep -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 || return 1
+	fi
+	return 0
+}
+
+cleanup() {
+	if [ -n "$VIRGL_PID" ]; then
+		if [ "$VIRGL_OWN_PGID" -eq 1 ]; then
+			kill -TERM "-$VIRGL_PID" "$VIRGL_PID" 2>/dev/null || :
+		else
+			kill -TERM "$VIRGL_PID" 2>/dev/null || :
+		fi
+		_ci=0
+		while [ "$_ci" -lt 10 ]; do
+			if [ "$VIRGL_OWN_PGID" -eq 1 ]; then
+				kill -0 "-$VIRGL_PID" 2>/dev/null || break
+			else
+				kill -0 "$VIRGL_PID" 2>/dev/null || break
+			fi
+			if command -v dots_sleep >/dev/null 2>&1; then
+				dots_sleep 0.1
+			else
+				sleep 1
+			fi
+			_ci=$((_ci + 1))
+		done
+		if [ "$VIRGL_OWN_PGID" -eq 1 ]; then
+			kill -KILL "-$VIRGL_PID" "$VIRGL_PID" 2>/dev/null || :
+		else
+			kill -KILL "$VIRGL_PID" 2>/dev/null || :
+		fi
+		wait "$VIRGL_PID" 2>/dev/null || :
+		VIRGL_PID=""
+		rm -f "$VIRGL_SOCKET"
+	fi
+}
+
+start_virgl_ondemand() {
+	_bin=""
+	if command -v virgl_test_server_android >/dev/null 2>&1; then
+		_bin="$(command -v virgl_test_server_android)"
+	elif command -v virgl_test_server >/dev/null 2>&1; then
+		_bin="$(command -v virgl_test_server)"
+	else
+		printf 'gpu: virgl_test_server_android not found in PATH\n' >&2
+		exit 1
+	fi
+
+	_help="$("$_bin" -? 2>&1 || true)"
+	set --
+	case "${GPU_VIRGL_BACKEND:-${DWM_VIRGL_BACKEND:-auto}}" in
+		auto|native)
+			;;
+		angle-vulkan)
+			if printf '%s\n' "$_help" | grep -q -- '--angle-vulkan'; then
+				set -- --angle-vulkan
+			elif printf '%s\n' "$_help" | grep -q -- '--use-angle'; then
+				set -- --use-angle
+			fi
+			;;
+		angle-null)
+			printf '%s\n' "$_help" | grep -q -- '--angle-null' && set -- --angle-null
+			;;
+		angle-gl)
+			printf '%s\n' "$_help" | grep -q -- '--angle-gl' && set -- --angle-gl
+			;;
+	esac
+	if [ -n "${GPU_VIRGL_SOCKET:-}" ] && printf '%s\n' "$_help" | grep -q -- '--socket-path'; then
+		set -- "$@" --socket-path "$GPU_VIRGL_SOCKET"
+	fi
+
+	rm -f "$VIRGL_SOCKET"
+	_setsid=""
+	if command -v setsid >/dev/null 2>&1; then
+		_setsid="setsid"
+		VIRGL_OWN_PGID=1
+	fi
+	$_setsid env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u MESA_LOADER_DRIVER_OVERRIDE \
+	    -u LIBGL_KOPPER_DISABLE -u EGL_LOG_LEVEL -u MESA_NO_ERROR -u MESA_EXTENSION_OVERRIDE \
+	    -u MESA_GL_VERSION_OVERRIDE -u MESA_GLSL_VERSION_OVERRIDE -u VTEST_SOCKET_NAME \
+	    "$_bin" "$@" >/dev/null 2>&1 </dev/null &
+	VIRGL_PID=$!
+	trap 'cleanup; exit 130' INT
+	trap 'cleanup; exit 143' TERM HUP
+	trap cleanup EXIT
+
+	_i=0
+	while [ "$_i" -lt 30 ]; do
+		if [ -S "$VIRGL_SOCKET" ] && kill -0 "$VIRGL_PID" 2>/dev/null; then
+			return 0
+		fi
+		kill -0 "$VIRGL_PID" 2>/dev/null || break
+		if command -v dots_sleep >/dev/null 2>&1; then
+			dots_sleep 0.1
+		else
+			sleep 1
+		fi
+		_i=$((_i + 1))
+	done
+
+	printf 'gpu: virgl server failed to initialize socket %s\n' "$VIRGL_SOCKET" >&2
+	exit 1
+}
+
+if ! virgl_ready; then
+	start_virgl_ondemand
+fi
+
+unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
+export GALLIUM_DRIVER="virpipe"
+export LIBGL_KOPPER_DISABLE="1"
+export EGL_LOG_LEVEL="${EGL_LOG_LEVEL:-fatal}"
+export MESA_NO_ERROR="1"
+export MESA_EXTENSION_OVERRIDE="${MESA_EXTENSION_OVERRIDE:--GL_EXT_multisampled_render_to_texture}"
+export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-4.1COMPAT}"
+export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-410}"
+if [ -n "${GPU_VIRGL_SOCKET:-}" ]; then
+	export VTEST_SOCKET_NAME="$VIRGL_SOCKET"
+fi
+
+if [ -z "${GPU_CHROMIUM_FLAGS_OVERRIDE:-}" ]; then
+	_chr="${CHROMIUM_USER_FLAGS:---no-sandbox --ozone-platform=x11}"
+	for _flag in --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0; do
+		case " $_chr " in
+			*" $_flag "*) ;;
+			*) _chr="$_chr $_flag" ;;
+		esac
+	done
+	export CHROMIUM_USER_FLAGS="$_chr"
+fi
+
+if [ -z "$VIRGL_PID" ]; then
+	exec "$@"
+fi
+
+_rc=0
+"$@" || _rc=$?
+exit "$_rc"

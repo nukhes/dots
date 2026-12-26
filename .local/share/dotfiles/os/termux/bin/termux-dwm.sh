@@ -306,9 +306,8 @@ apply_gpu_env() {
 
     if [ -z "$_age_script" ]; then
         log "Warning: gpu-stack unavailable; using minimal swrast fallback"
-        unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE MESA_NO_ERROR MESA_EXTENSION_OVERRIDE VK_ICD_FILENAMES VK_DRIVER_FILES
+        unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE EGL_LOG_LEVEL MESA_NO_ERROR MESA_EXTENSION_OVERRIDE MESA_GL_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE VK_ICD_FILENAMES VK_DRIVER_FILES
         export GALLIUM_DRIVER="llvmpipe"
-        export MESA_LOADER_DRIVER_OVERRIDE="kms_swrast"
         export LIBGL_KOPPER_DISABLE="1"
         export LIBGL_ALWAYS_SOFTWARE="1"
         export GPU_STACK_BACKEND="swrast"
@@ -376,11 +375,18 @@ start_virgl_bridge() {
     _svb_help="$("$_svb_bin" -? 2>&1 || true)"
     set --
     case "${DWM_VIRGL_BACKEND:-auto}" in
+        auto|native)
+            ;;
         angle-vulkan)
             if printf '%s\n' "$_svb_help" | grep -q -- '--angle-vulkan'; then
                 set -- --angle-vulkan
             elif printf '%s\n' "$_svb_help" | grep -q -- '--use-angle'; then
                 set -- --use-angle
+            fi
+            ;;
+        angle-null)
+            if printf '%s\n' "$_svb_help" | grep -q -- '--angle-null'; then
+                set -- --angle-null
             fi
             ;;
         angle-gl)
@@ -394,8 +400,13 @@ start_virgl_bridge() {
     fi
 
     rm -f "$VIRGL_SOCKET"
-    log "Starting VirGL bridge: $_svb_bin $*"
-    "$_svb_bin" "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+    log "Starting VirGL bridge: $_svb_bin $* (VK_ICD=${VK_ICD_FILENAMES:-auto})"
+    _svb_setsid=""
+    command -v setsid >/dev/null 2>&1 && _svb_setsid="setsid"
+    $_svb_setsid env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u MESA_LOADER_DRIVER_OVERRIDE \
+        -u LIBGL_KOPPER_DISABLE -u EGL_LOG_LEVEL -u MESA_NO_ERROR -u MESA_EXTENSION_OVERRIDE \
+        -u MESA_GL_VERSION_OVERRIDE -u MESA_GLSL_VERSION_OVERRIDE -u VTEST_SOCKET_NAME \
+        "$_svb_bin" "$@" >>"$LOG_FILE" 2>&1 </dev/null &
     VIRGL_PID=$!
     printf '%s\n' "$VIRGL_PID" >"$VIRGL_PID_FILE"
 
@@ -418,10 +429,14 @@ start_virgl_bridge() {
 }
 
 stop_gpu_bridge() {
-    if [ -z "$VIRGL_PID" ] && [ -r "$VIRGL_PID_FILE" ]; then
-        VIRGL_PID="$(read_pid_file "$VIRGL_PID_FILE")"
+    if [ -r "$VIRGL_PID_FILE" ]; then
+        _sgb_file_pid="$(read_pid_file "$VIRGL_PID_FILE")"
+        [ -n "$_sgb_file_pid" ] && VIRGL_PID="$_sgb_file_pid"
     fi
     if [ -n "$VIRGL_PID" ]; then
+        if command -v setsid >/dev/null 2>&1; then
+            terminate_pgid "$VIRGL_PID" 10
+        fi
         terminate_pid "$VIRGL_PID" 10
         VIRGL_PID=""
     fi
@@ -557,7 +572,10 @@ stop_existing_session() {
 
     if [ -f "$VIRGL_PID_FILE" ]; then
         _ses_vpid="$(read_pid_file "$VIRGL_PID_FILE")"
-        [ -n "$_ses_vpid" ] && terminate_pid "$_ses_vpid" 10
+        if [ -n "$_ses_vpid" ]; then
+            command -v setsid >/dev/null 2>&1 && terminate_pgid "$_ses_vpid" 10
+            terminate_pid "$_ses_vpid" 10
+        fi
         rm -f "$VIRGL_PID_FILE"
     fi
 

@@ -48,6 +48,7 @@ trap cleanup_doc_workdir EXIT INT TERM HUP
 SCRIPT_NAME="$(basename -- "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 HOME_BIN="$HOME/bin"
+GPU_BIN="${GPU_BIN:-$HOME_BIN/gpu}"
 GPU_STACK_BIN="${GPU_STACK_BIN:-$HOME_BIN/gpu-stack}"
 DWM_SCRIPT_BIN="${DWM_SCRIPT_BIN:-$HOME_BIN/termux-dwm.sh}"
 DWM_SESSION_BIN="${DWM_SESSION_BIN:-$HOME_BIN/dwm-session}"
@@ -313,7 +314,7 @@ check_environment() {
             "Run: mkdir -p -m 700 \"$XDG_RUNTIME_DIR\""
     fi
 
-    # PATH order check: ~/bin must precede $PREFIX/bin for wrappers like ~/bin/st
+    # PATH order check: ~/bin must precede $PREFIX/bin for local wrappers (gpu, xdg-open, clip)
     _ce_pos_home=0
     _ce_pos_sys=0
     _ce_idx=0
@@ -332,10 +333,10 @@ check_environment() {
 
     if [ "$_ce_pos_home" -eq 0 ]; then
         report_warn "$HOME/bin is not in PATH" \
-            "Add 'export PATH=\"\$HOME/bin:\$PATH\"' in ~/.profile and ~/.bashrc so wrappers like ~/bin/st take priority"
+            "Add 'export PATH=\"\$HOME/bin:\$PATH\"' in ~/.profile and ~/.bashrc so local wrappers in ~/bin take priority"
     elif [ "$_ce_pos_sys" -gt 0 ] && [ "$_ce_pos_home" -gt "$_ce_pos_sys" ]; then
         report_warn "$HOME/bin appears after $SYS_PREFIX/bin in PATH" \
-            "Prepend \$HOME/bin before \$PREFIX/bin so HiDPI wrapper ~/bin/st overrides $SYS_PREFIX/bin/st"
+            "Prepend \$HOME/bin before \$PREFIX/bin so local wrappers (gpu, xdg-open, clip) override $SYS_PREFIX/bin"
     else
         report_pass "PATH includes $HOME/bin ahead of $SYS_PREFIX/bin"
     fi
@@ -554,6 +555,7 @@ check_binaries_and_packages() {
     check_script_file "$DWM_SCRIPT_BIN" "termux-dwm.sh" 1
     check_script_file "$DWM_SESSION_BIN" "dwm-session" 1
     check_script_file "$DOTS_APPLY_BIN" "dots-apply" 1
+    check_script_file "$GPU_BIN" "gpu wrapper" 1
     check_script_file "$GPU_STACK_BIN" "gpu-stack" 1
     check_script_file "$X11_PREFS_BIN" "termux-x11-prefs" 1
     check_script_file "$SUCKLESS_BIN" "suckless" 1
@@ -650,10 +652,14 @@ check_binaries_and_packages() {
             report_fail "Conflicting package installed: vulkan-loader-android" \
                 "Replace with 'vulkan-loader-generic' (vulkan-loader-android breaks Mesa and lacks X11 WSI)"
         fi
+        if is_pkg_installed mesa-vulkan-icd-swrast; then
+            report_warn "Software Vulkan ICD installed: mesa-vulkan-icd-swrast" \
+                "Remove with 'pkg remove mesa-vulkan-icd-swrast' to avoid software Vulkan fallback"
+        fi
 
         _cbp_pkg_miss=""
         _cbp_pkg_summary=""
-        for _cbp_p in mesa vulkan-loader-generic termux-x11-nightly virglrenderer-android; do
+        for _cbp_p in mesa vulkan-loader-generic termux-x11-nightly virglrenderer-android angle-android; do
             if is_pkg_installed "$_cbp_p"; then
                 _cbp_v="$(pkg_version "$_cbp_p")"
                 _cbp_pkg_summary="${_cbp_pkg_summary:+$_cbp_pkg_summary, }${_cbp_p}=${_cbp_v}"
@@ -784,7 +790,7 @@ check_graphics_stack() {
     _cg_summary="$(sh -c '
         unset CHROMIUM_USER_FLAGS
         eval "$1"
-        printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
+        printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
             "${GPU_STACK_BACKEND:-}" \
             "${GPU_STACK_VULKAN_DEVICE:-}" \
             "${GPU_STACK_VULKAN_ICD:-}" \
@@ -793,9 +799,10 @@ check_graphics_stack() {
             "${GALLIUM_DRIVER:-}" \
             "${MESA_LOADER_DRIVER_OVERRIDE:-}" \
             "${LIBGL_KOPPER_DISABLE:-}" \
-            "${MESA_EXTENSION_OVERRIDE:-}" \
+            "${LIBGL_ALWAYS_SOFTWARE:-}" \
             "${XDG_DATA_DIRS:-}" \
-            "${CHROMIUM_USER_FLAGS:-}"
+            "${CHROMIUM_USER_FLAGS:-}" \
+            "${VK_ICD_FILENAMES:-}"
     ' sh "$_cg_env_out" 2>/dev/null || true)"
 
     _cg_backend="$(printf '%s\n' "$_cg_summary" | sed -n '1p')"
@@ -806,7 +813,7 @@ check_graphics_stack() {
     _cg_gallium="$(printf '%s\n' "$_cg_summary" | sed -n '6p')"
     _cg_loader="$(printf '%s\n' "$_cg_summary" | sed -n '7p')"
     _cg_kopper="$(printf '%s\n' "$_cg_summary" | sed -n '8p')"
-    _cg_ext_ovr="$(printf '%s\n' "$_cg_summary" | sed -n '9p')"
+    _cg_sw="$(printf '%s\n' "$_cg_summary" | sed -n '9p')"
     _cg_xdg_data="$(printf '%s\n' "$_cg_summary" | sed -n '10p')"
     _cg_chr_flags="$(printf '%s\n' "$_cg_summary" | sed -n '11p')"
 
@@ -836,34 +843,34 @@ check_graphics_stack() {
             ;;
     esac
 
-    # Validate VirGL + Mesa 26.3 stability workarounds (GRAPHICS_STACK.md §4.3 & §4.5)
+    # Validate VirGL isolation (dwm on llvmpipe + on-demand gpu wrapper on VirGL native GLES)
     if [ "$_cg_backend" = "virgl" ]; then
-        if [ "$_cg_gallium" = "virpipe" ] && [ "$_cg_loader" = "kms_swrast" ] && [ "$_cg_kopper" = "1" ]; then
-            report_pass "Mesa VirGL GLX/EGL bridge vars verified (GALLIUM_DRIVER=virpipe, kms_swrast, LIBGL_KOPPER_DISABLE=1)"
+        if [ "$_cg_gallium" = "llvmpipe" ] && [ "$_cg_sw" = "1" ] && [ -z "$_cg_loader" ] && [ "$_cg_kopper" = "1" ]; then
+            report_pass "Base dwm session isolated in software (llvmpipe, LIBGL_ALWAYS_SOFTWARE=1, LIBGL_KOPPER_DISABLE=1)"
         else
-            report_warn "Mesa VirGL bridge vars deviate from validated combo (GALLIUM=$_cg_gallium LOADER=$_cg_loader KOPPER=$_cg_kopper)" \
-                "Expected GALLIUM_DRIVER=virpipe, MESA_LOADER_DRIVER_OVERRIDE=kms_swrast, LIBGL_KOPPER_DISABLE=1"
+            report_warn "Base session isolation vars deviate (GALLIUM=$_cg_gallium SW=$_cg_sw LOADER=${_cg_loader:-unset} KOPPER=$_cg_kopper)" \
+                "Expected GALLIUM_DRIVER=llvmpipe, LIBGL_ALWAYS_SOFTWARE=1, MESA_LOADER_DRIVER_OVERRIDE unset, LIBGL_KOPPER_DISABLE=1"
         fi
 
-        case "$_cg_ext_ovr" in
-            *"-GL_EXT_multisampled_render_to_texture"*)
-                report_pass "WebGL2 AA VirGL crash guard active (MESA_EXTENSION_OVERRIDE=$_cg_ext_ovr)"
-                ;;
-            *)
-                report_warn "Missing MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture" \
-                    "WebGL2 with antialias:true may crash virglrenderer with 0x8d56 (GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE)"
-                ;;
-        esac
+        if [ "$_cg_virgl_be" = "native" ]; then
+            report_pass "VirGL default backend targets native Android GLES (avoids ANGLE-Vulkan glyph/icon corruption)"
+        else
+            report_info "VirGL backend override active: $_cg_virgl_be"
+        fi
 
-        case "$_cg_chr_flags" in
-            *"--use-angle=gles-egl"*"--gpu-rasterization-msaa-sample-count=0"*|*"--gpu-rasterization-msaa-sample-count=0"*"--use-angle=gles-egl"*)
-                report_pass "Chromium VirGL flags verified (--use-angle=gles-egl + MSAA sample-count=0)"
-                ;;
-            *)
-                report_warn "Chromium flags may lack VirGL stability flags: $_cg_chr_flags" \
-                    "Recommended: --use-gl=angle --use-angle=gles-egl --gpu-rasterization-msaa-sample-count=0"
-                ;;
-        esac
+        if [ -r "$GPU_BIN" ] && \
+           grep -q 'GALLIUM_DRIVER="virpipe"' "$GPU_BIN" && \
+           grep -q 'unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE' "$GPU_BIN" && \
+           grep -q 'LIBGL_KOPPER_DISABLE="1"' "$GPU_BIN" && \
+           grep -q 'EGL_LOG_LEVEL=' "$GPU_BIN" && \
+           grep -q 'GL_EXT_multisampled_render_to_texture' "$GPU_BIN" && \
+           grep -q '4.1COMPAT' "$GPU_BIN" && \
+           grep -q '410' "$GPU_BIN"; then
+            report_pass "gpu wrapper guards verified (virpipe, 4.1COMPAT/410, LIBGL_KOPPER_DISABLE=1, EGL_LOG_LEVEL, WebGL2 MSAA fix)"
+        else
+            report_warn "gpu wrapper ($GPU_BIN) is missing one or more validated Mesa 26.3 / virpipe guards" \
+                "Check ~/bin/gpu against docs/SM-X400/GRAPHICS_STACK.md"
+        fi
     fi
 
     # Offline hardware Vulkan probe (works even when X11 is stopped)
@@ -971,17 +978,26 @@ check_live_graphics() {
         elif [ -x "$3" ]; then
             eval "$("$3" env)"
         fi
-        # GLX
-        _glx_ren="" ; _glx_acc=""
+        # GLX (base session + gpu wrapper when backend=virgl)
+        _glx_ren="" ; _glx_acc="" ; _gglx_ren="" ; _gglx_acc=""
         if command -v glxinfo >/dev/null 2>&1; then
             _g="$(_rt 5 glxinfo -B 2>/dev/null || true)"
             _glx_ren="$(printf "%s\n" "$_g" | sed -n "s/^OpenGL renderer string:[[:space:]]*//p" | head -n 1)"
             _glx_acc="$(printf "%s\n" "$_g" | sed -n "s/^[[:space:]]*Accelerated:[[:space:]]*//p" | head -n 1)"
+            if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] && [ -x "$4" ]; then
+                _gg="$(_rt 5 "$4" glxinfo -B 2>/dev/null || true)"
+                _gglx_ren="$(printf "%s\n" "$_gg" | sed -n "s/^OpenGL renderer string:[[:space:]]*//p" | head -n 1)"
+                _gglx_acc="$(printf "%s\n" "$_gg" | sed -n "s/^[[:space:]]*Accelerated:[[:space:]]*//p" | head -n 1)"
+            fi
         fi
-        # EGL/GLES X11
+        # EGL/GLES X11 (via gpu wrapper when backend=virgl)
         _egl_ren="" ; _egl_ver=""
         if command -v eglinfo >/dev/null 2>&1; then
-            _e="$(_rt 5 eglinfo -B 2>/dev/null | sed -n "/X11 platform/,/Surfaceless platform/p" || true)"
+            if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] && [ -x "$4" ]; then
+                _e="$(_rt 5 "$4" eglinfo -B 2>/dev/null | sed -n "/X11 platform/,/Surfaceless platform/p" || true)"
+            else
+                _e="$(_rt 5 eglinfo -B 2>/dev/null | sed -n "/X11 platform/,/Surfaceless platform/p" || true)"
+            fi
             _egl_ren="$(printf "%s\n" "$_e" | sed -n "s/^OpenGL ES profile renderer:[[:space:]]*//p" | head -n 1)"
             _egl_ver="$(printf "%s\n" "$_e" | sed -n "s/^OpenGL ES profile version:[[:space:]]*//p" | head -n 1)"
         fi
@@ -992,7 +1008,7 @@ check_live_graphics() {
             _vk_dev="$(printf "%s\n" "$_v" | sed -n "s/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p" | head -n 1)"
             _vk_type="$(printf "%s\n" "$_v" | sed -n "s/^[[:space:]]*deviceType[[:space:]]*=[[:space:]]*//p" | head -n 1)"
         fi
-        printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
+        printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
             "${GPU_STACK_BACKEND:-}" \
             "${GALLIUM_DRIVER:-}" \
             "$_glx_ren" \
@@ -1000,8 +1016,10 @@ check_live_graphics() {
             "$_egl_ren" \
             "$_egl_ver" \
             "$_vk_dev" \
-            "$_vk_type"
-    ' sh "$_clg_disp" "$_clg_env_file" "$GPU_STACK_BIN" 2>/dev/null || true)"
+            "$_vk_type" \
+            "$_gglx_ren" \
+            "$_gglx_acc"
+    ' sh "$_clg_disp" "$_clg_env_file" "$GPU_STACK_BIN" "$GPU_BIN" 2>/dev/null || true)"
 
     _clg_be="$(printf '%s\n' "$_clg_live_out" | sed -n '1p')"
     _clg_gal="$(printf '%s\n' "$_clg_live_out" | sed -n '2p')"
@@ -1011,9 +1029,25 @@ check_live_graphics() {
     _clg_egl_ver="$(printf '%s\n' "$_clg_live_out" | sed -n '6p')"
     _clg_vk_dev="$(printf '%s\n' "$_clg_live_out" | sed -n '7p')"
     _clg_vk_type="$(printf '%s\n' "$_clg_live_out" | sed -n '8p')"
+    _clg_gglx_ren="$(printf '%s\n' "$_clg_live_out" | sed -n '9p')"
+    _clg_gglx_acc="$(printf '%s\n' "$_clg_live_out" | sed -n '10p')"
 
     if command -v glxinfo >/dev/null 2>&1; then
-        if [ -n "$_clg_glx_ren" ] && [ "$_clg_glx_acc" = "yes" ]; then
+        if [ "$_clg_be" = "virgl" ]; then
+            if [ -n "$_clg_glx_ren" ] && [ "${_clg_glx_acc:-no}" != "yes" ]; then
+                report_pass "Live base session GLX isolated in software: $_clg_glx_ren"
+            elif [ -n "$_clg_glx_ren" ]; then
+                report_warn "Live base session GLX is accelerated (expected software isolation): $_clg_glx_ren"
+            else
+                report_fail "Live base session GLX initialization failed on $_clg_disp"
+            fi
+            if [ -n "$_clg_gglx_ren" ] && [ "$_clg_gglx_acc" = "yes" ]; then
+                report_pass "Live gpu wrapper GLX hardware accelerated: $_clg_gglx_ren"
+            else
+                report_fail "Live gpu wrapper GLX failed on $_clg_disp (${_clg_gglx_ren:-none}, Accelerated: ${_clg_gglx_acc:-no})" \
+                    "Run 'termux-dwm.sh --audit' to inspect gpu/VirGL details"
+            fi
+        elif [ -n "$_clg_glx_ren" ] && [ "$_clg_glx_acc" = "yes" ]; then
             report_pass "Live GLX hardware accelerated: $_clg_glx_ren"
         elif [ -n "$_clg_glx_ren" ]; then
             report_warn "Live GLX running in software: $_clg_glx_ren (Accelerated: ${_clg_glx_acc:-no})" \
@@ -1036,7 +1070,7 @@ check_live_graphics() {
             esac
         else
             report_fail "Live EGL/GLES X11 initialization failed on $_clg_disp" \
-                "Verify MESA_LOADER_DRIVER_OVERRIDE=kms_swrast and VirGL socket"
+                "Verify LIBGL_KOPPER_DISABLE=1, unset MESA_LOADER_DRIVER_OVERRIDE, and VirGL socket"
         fi
     fi
 
@@ -1055,12 +1089,12 @@ check_live_graphics() {
         fi
     fi
 
-    if [ "$_clg_gal" = "virpipe" ]; then
+    if [ "$_clg_be" = "virgl" ] || [ "$_clg_gal" = "virpipe" ]; then
         _clg_vsock="${GPU_VIRGL_SOCKET:-$DOC_TMPDIR/.virgl_test}"
         if [ -S "$_clg_vsock" ]; then
             report_pass "Live VirGL socket active: $_clg_vsock"
         else
-            report_fail "GALLIUM_DRIVER=virpipe active but VirGL socket missing: $_clg_vsock" \
+            report_fail "VirGL backend active but VirGL socket missing: $_clg_vsock" \
                 "Restart session via 'termux-dwm.sh --stop && termux-dwm.sh --bg'"
         fi
     fi
@@ -1159,7 +1193,7 @@ check_session_and_audio() {
         if command -v pgrep >/dev/null 2>&1; then
             _csa_orphans=""
             pgrep -x dwm >/dev/null 2>&1 && _csa_orphans="${_csa_orphans:+$_csa_orphans }dwm"
-            pgrep -x virgl_test_server_android >/dev/null 2>&1 && _csa_orphans="${_csa_orphans:+$_csa_orphans }virgl_test_server_android"
+            pgrep -f '^([^[:space:]]*/)?virgl_test_server' >/dev/null 2>&1 && _csa_orphans="${_csa_orphans:+$_csa_orphans }virgl_test_server_android"
             if [ -n "$_csa_orphans" ]; then
                 report_warn "Orphan process(es) running without supervisor: $_csa_orphans" \
                     "Run 'termux-dwm.sh --stop' to terminate orphaned processes cleanly"

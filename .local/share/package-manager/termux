@@ -23,6 +23,7 @@ mesa
 vulkan-loader-generic
 pipetto-crypto-vulkan-icd-wrapper
 virglrenderer-android
+angle-android
 vulkan-tools
 mesa-demos
 # Optional Adreno hardware Vulkan ICD (uncomment on Qualcomm Adreno devices):
