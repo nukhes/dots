@@ -20,19 +20,35 @@ A estratégia adotada resolve isso preservando a simplicidade do bare Git (`~/.c
 
 ## 2. Arquitetura em 3 Camadas
 
-```mermaid
-flowchart TD
-    REPO["Bare Git Repo (~/.cfg)<br/>work-tree = $HOME | showUntrackedFiles = no"]
-
-    REPO --> L1["Camada 1: Common (OS-Agnóstica)<br/>Checkout direto em $HOME"]
-    REPO --> L2["Camada 2: Platform Overlays<br/>~/.local/share/dotfiles/os/{termux,linux,bsd}/"]
-    HOST["Camada 3: Host / Local (Untracked)<br/>Nunca versionada no ~/.cfg"]
-
-    L2 -->|"~/bin/dots-apply (detecta OS via env.sh)"| SYM["Symlinks seletivos em $HOME<br/>(invisíveis no config status)"]
-
-    L1 --> RT["Ambiente Final em Runtime"]
-    SYM --> RT
-    HOST -->|"include / source / merge"| RT
+```text
+      +-----------------------------------------------+
+      |            Bare Git Repo (~/.cfg)             |
+      |  work-tree = $HOME | showUntrackedFiles = no  |
+      +-----------------------+-----------------------+
+                              |
+             +----------------+----------------+
+             |                                 |
+             v                                 v
++-------------------------+   +---------------------------------+   +----------------------------+
+| Camada 1: Common        |   | Camada 2: Platform Overlays     |   | Camada 3: Host / Local     |
+| (OS-Agnóstica)          |   | ~/.local/share/dotfiles/os/     |   | (Untracked)                |
+| Checkout direto ($HOME) |   |   {termux,linux,bsd}/           |   | Nunca versionada no ~/.cfg |
++------------+------------+   +----------------+----------------+   +-------------+--------------+
+             |                                 |                                  |
+             |                                 | ~/bin/dots-apply                 |
+             |                                 | (detecta OS via env.sh)          |
+             |                                 v                                  |
+             |                +---------------------------------+                 |
+             |                | Symlinks seletivos em $HOME     |                 | include /
+             |                | (invisíveis no config status)   |                 | source / merge
+             |                +----------------+----------------+                 |
+             |                                 |                                  |
+             +---------------------------------+----------------------------------+
+                                               |
+                                               v
+                              +---------------------------------+
+                              |    Ambiente Final em Runtime    |
+                              +---------------------------------+
 ```
 
 ### Camada 1 — Common (OS-Agnóstica, rastreada na raiz de `$HOME`)
