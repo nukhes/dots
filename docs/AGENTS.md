@@ -20,7 +20,7 @@
 
 | Area | Files | Purpose |
 | --- | --- | --- |
-| **Shared POSIX Lib & Deployer** | `.local/lib/sh/env.sh`, `bin/dots-apply` | OS/prefix/tmpdir detection, safe `XDG_RUNTIME_DIR` (`0700`), deterministic `PATH`, `mktemp`, portable `timeout`/fractional `sleep`, canonical path resolution, shared HiDPI scaling math, and platform overlay symlink deployer. |
+| **Shared POSIX Lib, Deployer & Doctor** | `.local/lib/sh/env.sh`, `bin/dots-apply`, `bin/dots-doctor` | OS/prefix/tmpdir detection, safe `XDG_RUNTIME_DIR` (`0700`), deterministic `PATH`, `mktemp`, portable `timeout`/fractional `sleep`, canonical path resolution, shared HiDPI scaling math, platform overlay symlink deployer, and cross-platform/cross-device health, ABI, Fontconfig, GPU & runtime auditor. |
 | **Shell & CLI** | `.profile`, `.bashrc`, `.zshrc`, `.aliases` | Minimal shells sourcing `env.sh` + optional `~/.config/shell/local.sh`; subshell-isolated `upd()` supporting `pkg`, `nixos-rebuild`, `apk`, `apt-get`, `pacman`, `dnf`, `zypper`, `xbps-install`, `pkg_add`, `brew`. |
 | **Dev Tools** | `.gitconfig`, `.tmux.conf`, `.config/nvim/init.lua`, `.gemini/config/config.json` | Git workflow including untracked `~/.gitconfig.local`; tmux (`Ctrl-a` prefix) and Neovim (`unnamedplus`, dark) wired to the platform-agnostic `clip` wrapper. |
 | **Clipboard & MIME** | `bin/clip`, `bin/termux-clip`, `bin/xdg-open`, `.config/mimeapps.list`, `.local/share/applications/*.desktop` | Agnostic clipboard dispatcher (`wl-copy` → `termux-clip` → `xclip`/`xsel` → `pbcopy` → OSC 52/cache); hardened X11/XFixes `termux-clip` (dynamic `libX11`, sender `INCR`, `flock` singleton, async `Termux:API`, ICCCM timestamps); multi-arg context-aware `xdg-open`. |
@@ -71,7 +71,7 @@ Termux / Android:
 ```sh
 ~/bin/dots-apply --force            # Deploy current OS platform overlay
 ~/bin/suckless install              # Rebuild dwm, dmenu, st, slstatus into ~/.local/bin
-~/bin/termux-doctor.sh --skip-live  # Static health & use-case audit (Termux)
+~/bin/dots-doctor --skip-live       # Cross-platform health, ABI, font, GPU & use-case audit (alias: termux-doctor.sh)
 ~/bin/termux-dwm.sh --status        # Session, scaling, VirGL, clipboard, audio, GPU probe
 ~/bin/termux-dwm.sh --audit         # Live X11/Vulkan/GLX/EGL/VirGL verification
 ~/bin/clip status                   # Active clipboard backend check
