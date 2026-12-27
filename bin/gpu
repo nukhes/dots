@@ -23,28 +23,32 @@ GPU_APPS_LOCAL_CONFIG="${GPU_APPS_LOCAL_CONFIG:-$GPU_CONFIG_DIR/apps.local.conf}
 usage() {
 	cat <<'EOF'
 Usage:
-  gpu [--dry-run] [--auto] [--detached] [--] <command> [args...]
+  gpu [--profile NAME] [--dry-run] [--auto] [--detached] [--] <command> [args...]
   gpu --match <command>
   gpu --list
   gpu -h | --help
 
 Options:
-  --auto       Accelerate only if <command> matches ~/.config/gpu/apps.conf
-               (plus optional ~/.config/gpu/apps.local.conf); else exec as-is
-  --detached   Keep on-demand VirGL server alive after launcher exits (e.g. gio open)
-  --match CMD  Exit 0 if CMD matches the GPU app registry, 1 otherwise
-  --list       Print effective app-binding rules from config files
-  --dry-run    Print resolved backend, environment, and command without running
-  -h, --help   Show this help message
+  --profile NAME  Select GPU backend profile explicitly for this launch:
+                  auto | virgl | panvk | panvk-zink | zink | turnip | native | swrast
+  --auto          Accelerate only if <command> matches ~/.config/gpu/apps.conf
+                  (plus optional ~/.config/gpu/apps.local.conf); else exec as-is
+  --detached      Keep on-demand VirGL server alive after launcher exits (e.g. gio open)
+  --match CMD     Exit 0 if CMD matches the GPU app registry, 1 otherwise
+  --list          Print effective app-binding rules from config files
+  --dry-run       Print resolved backend, environment, and command without running
+  -h, --help      Show this help message
 
 Environment overrides:
+  GPU_PROFILE / GPU_MODE / DWM_GPU_MODE
+                                auto | virgl | panvk | panvk-zink | zink | turnip | native | swrast
   GPU_APPS_CONFIG               Primary app-list file (default: ~/.config/gpu/apps.conf)
   GPU_APPS_LOCAL_CONFIG         Local override file (default: ~/.config/gpu/apps.local.conf)
-  GPU_MODE / DWM_GPU_MODE       auto | virgl | zink | turnip | native | swrast
   GPU_VIRGL_BACKEND             auto | native | angle-vulkan | angle-null | angle-gl
   GPU_VIRGL_SOCKET              Custom VirGL Unix socket path
   GPU_VIRGL_NO_AUTOSTART        Set to 1 to refuse auto-spawning VirGL (useful for audits)
   GPU_VK_ICD / DWM_VK_ICD       Explicit Vulkan ICD manifest JSON (supports colon lists)
+  GPU_PANVK_ICD                 Explicit PanVK ICD manifest JSON (for panvk / panvk-zink)
   GPU_CHROMIUM_FLAGS_OVERRIDE   Explicit Chromium flags (replaces auto-composed flags)
   GPU_OFFLOAD_CMD               Optional offload prefix on Linux/BSD (e.g. "prime-run")
 EOF
@@ -175,31 +179,68 @@ vk_icd_list_valid() {
 	[ "$_vlv_any" -eq 1 ]
 }
 
+resolve_panvk_icd() {
+	for _cand in "${GPU_PANVK_ICD:-}" "${GPU_VK_ICD:-}" "${DWM_VK_ICD:-}"; do
+		if [ -n "$_cand" ] && vk_icd_list_valid "$_cand"; then
+			printf '%s\n' "$_cand"
+			return 0
+		fi
+	done
+	_xdg_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+	for _f in \
+		"$HOME/.local/opt/panvk/panfrost_icd.aarch64.json" \
+		"$HOME/.local/opt/panvk/panvk_icd.aarch64.json" \
+		"$_xdg_home"/gpu/icd/panfrost_icd*.json \
+		"$_xdg_home"/gpu/icd/*panvk*.json \
+		"$_xdg_home"/vulkan/icd.d/panfrost_icd*.json \
+		"$_xdg_home"/vulkan/icd.d/*panvk*.json \
+		"$SYS_PREFIX"/share/vulkan/icd.d/panfrost_icd*.json \
+		"$SYS_PREFIX"/share/vulkan/icd.d/*panvk*.json; do
+		[ -f "$_f" ] && { printf '%s\n' "$_f"; return 0; }
+	done
+	return 1
+}
+
 resolve_vk_icd() {
 	_rvi_backend="${1:-virgl}"
+	if [ "$_rvi_backend" = "panvk" ] || [ "$_rvi_backend" = "panvk-zink" ]; then
+		resolve_panvk_icd
+		return $?
+	fi
 	for _cand in "${GPU_VK_ICD:-}" "${DWM_VK_ICD:-}" "${VK_ICD_FILENAMES:-}" "${VK_DRIVER_FILES:-}"; do
 		if [ -n "$_cand" ] && vk_icd_list_valid "$_cand"; then
 			printf '%s\n' "$_cand"
 			return 0
 		fi
 	done
+	_xdg_icd_dir="${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d"
 	_icd_dir="$SYS_PREFIX/share/vulkan/icd.d"
-	if [ "$_rvi_backend" = "turnip" ] && [ -d "$_icd_dir" ]; then
-		for _f in "$_icd_dir"/freedreno_icd*.json "$_icd_dir"/*turnip*.json; do
-			[ -f "$_f" ] && { printf '%s\n' "$_f"; return 0; }
+	if [ "$_rvi_backend" = "turnip" ]; then
+		for _d in "$_xdg_icd_dir" "$_icd_dir"; do
+			[ -d "$_d" ] || continue
+			for _f in "$_d"/freedreno_icd*.json "$_d"/*turnip*.json; do
+				[ -f "$_f" ] && { printf '%s\n' "$_f"; return 0; }
+			done
 		done
 	fi
 	if [ -n "${GPU_STACK_VULKAN_ICD:-}" ] && vk_icd_list_valid "$GPU_STACK_VULKAN_ICD"; then
 		printf '%s\n' "$GPU_STACK_VULKAN_ICD"
 		return 0
 	fi
-	[ -d "$_icd_dir" ] || return 1
-	for _f in "$_icd_dir"/*wrapper*.json "$_icd_dir"/*.json; do
-		[ -f "$_f" ] || continue
-		case "$(basename -- "$_f" | tr '[:upper:]' '[:lower:]')" in
-			lvp_icd*|*swrast*|*swiftshader*|*lavapipe*|*mock*) continue ;;
-			*) printf '%s\n' "$_f"; return 0 ;;
-		esac
+	for _d in "$_icd_dir" "$_xdg_icd_dir"; do
+		[ -d "$_d" ] || continue
+		for _f in "$_d"/*wrapper*.json "$_d"/*.json; do
+			[ -f "$_f" ] || continue
+			case "$(basename -- "$_f" | tr '[:upper:]' '[:lower:]')" in
+				lvp_icd*|*swrast*|*swiftshader*|*lavapipe*|*mock*) continue ;;
+				panfrost_icd*|*panvk*)
+					[ "$_rvi_backend" = "virgl" ] && continue
+					printf '%s\n' "$_f"
+					return 0
+					;;
+				*) printf '%s\n' "$_f"; return 0 ;;
+			esac
+		done
 	done
 	return 1
 }
@@ -221,7 +262,7 @@ compose_chromium_flags() {
 	set -f
 	for _ccf_tok in $_ccf_existing; do
 		case "$_ccf_tok" in
-			--use-gl=*|--use-angle=*|--disable-gpu|--disable-gpu-rasterization)
+			--use-gl=*|--use-angle=*|--disable-gpu|--disable-gpu-rasterization|--enable-features=Vulkan)
 				continue
 				;;
 			--ignore-gpu-blocklist|--enable-gpu-rasterization|--gpu-rasterization-msaa-sample-count=*)
@@ -244,7 +285,10 @@ compose_chromium_flags() {
 		virgl)
 			_ccf_req="$_ccf_req --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0 --enable-smooth-scrolling"
 			;;
-		turnip|zink)
+		panvk)
+			_ccf_req="$_ccf_req --use-gl=angle --use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist --enable-gpu-rasterization --enable-smooth-scrolling"
+			;;
+		turnip|zink|panvk-zink)
 			_ccf_req="$_ccf_req --use-gl=angle --use-angle=gl --ignore-gpu-blocklist --enable-gpu-rasterization --enable-smooth-scrolling"
 			;;
 		swrast)
@@ -503,6 +547,18 @@ run_target_cmd() {
 	exit "$_rc"
 }
 
+apply_panvk_wsi_shims() {
+	_apw_icd="$1"
+	[ -n "$_apw_icd" ] || return 0
+	_apw_dir="$(dirname -- "${_apw_icd%%:*}")/wsi-shims"
+	[ -d "$_apw_dir" ] || return 0
+	case ":${LD_LIBRARY_PATH:-}:" in
+		*":$_apw_dir:"*) ;;
+		"::") export LD_LIBRARY_PATH="$_apw_dir" ;;
+		*)    export LD_LIBRARY_PATH="${_apw_dir}:${LD_LIBRARY_PATH}" ;;
+	esac
+}
+
 print_dry_run() {
 	_pdr_backend="$1"
 	_pdr_match="$2"
@@ -525,6 +581,7 @@ print_dry_run() {
 	printf 'MESA_EXTENSION_OVERRIDE=%s\n' "${MESA_EXTENSION_OVERRIDE:-}"
 	printf 'VK_ICD_FILENAMES=%s\n' "${VK_ICD_FILENAMES:-}"
 	printf 'VK_DRIVER_FILES=%s\n' "${VK_DRIVER_FILES:-}"
+	printf 'LD_LIBRARY_PATH=%s\n' "${LD_LIBRARY_PATH:-}"
 	printf 'VIRGL_SOCKET=%s\n' "${VIRGL_SOCKET:-}"
 	printf 'VTEST_SOCKET_NAME=%s\n' "${VTEST_SOCKET_NAME:-}"
 	printf 'CHROMIUM_USER_FLAGS=%s\n' "${CHROMIUM_USER_FLAGS:-}"
@@ -536,6 +593,7 @@ print_dry_run() {
 # ---------------------------------------------------------------------------
 OPT_AUTO=0
 OPT_DRY_RUN=0
+OPT_PROFILE=""
 
 if [ $# -eq 0 ]; then
 	usage >&2
@@ -556,6 +614,11 @@ while [ $# -gt 0 ]; do
 			[ $# -ge 2 ] || { printf 'gpu: --match requires a command name\n' >&2; exit 2; }
 			app_matches_registry "$2"
 			exit $?
+			;;
+		--profile)
+			[ $# -ge 2 ] || { printf 'gpu: --profile requires a backend name\n' >&2; exit 2; }
+			OPT_PROFILE="$2"
+			shift 2
 			;;
 		--auto)
 			OPT_AUTO=1
@@ -637,7 +700,7 @@ esac
 
 hydrate_session_env
 
-ACTIVE_BACKEND="${GPU_MODE:-${DWM_GPU_MODE:-${GPU_STACK_BACKEND:-auto}}}"
+ACTIVE_BACKEND="${OPT_PROFILE:-${GPU_PROFILE:-${GPU_MODE:-${DWM_GPU_MODE:-${GPU_STACK_BACKEND:-auto}}}}}"
 case "$ACTIVE_BACKEND" in
 	native)
 		if [ "$OPT_DRY_RUN" -eq 1 ]; then
@@ -647,7 +710,8 @@ case "$ACTIVE_BACKEND" in
 		exec "$@"
 		;;
 	swrast)
-		unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG
+		unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG MESA_EXTENSION_OVERRIDE \
+		      MESA_GL_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE MESA_NO_ERROR VTEST_SOCKET_NAME
 		export GALLIUM_DRIVER="llvmpipe"
 		export LIBGL_ALWAYS_SOFTWARE="1"
 		export LIBGL_KOPPER_DISABLE="1"
@@ -658,15 +722,49 @@ case "$ACTIVE_BACKEND" in
 		fi
 		run_target_cmd "$@"
 		;;
-	turnip|zink)
-		VK_ICD="$(resolve_vk_icd "$ACTIVE_BACKEND" || true)"
+	panvk)
+		VK_ICD="$(resolve_vk_icd "panvk" || true)"
+		if [ -z "$VK_ICD" ] && [ "$OPT_DRY_RUN" -ne 1 ]; then
+			printf 'gpu: no PanVK ICD manifest found (stage ~/.local/opt/panvk/panfrost_icd.aarch64.json or set GPU_PANVK_ICD/GPU_VK_ICD)\n' >&2
+			exit 1
+		fi
+		unset MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG MESA_EXTENSION_OVERRIDE \
+		      MESA_GL_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE MESA_NO_ERROR VTEST_SOCKET_NAME
 		if [ -n "$VK_ICD" ]; then
 			export VK_ICD_FILENAMES="$VK_ICD"
 			export VK_DRIVER_FILES="$VK_ICD"
+			apply_panvk_wsi_shims "$VK_ICD"
+		else
+			unset VK_ICD_FILENAMES VK_DRIVER_FILES
 		fi
-		unset LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE
+		export GALLIUM_DRIVER="llvmpipe"
+		export LIBGL_ALWAYS_SOFTWARE="1"
+		export LIBGL_KOPPER_DISABLE="1"
+		compose_chromium_flags "panvk"
+		if [ "$OPT_DRY_RUN" -eq 1 ]; then
+			print_dry_run "panvk" "$MATCH_STATE" "$@"
+			exit 0
+		fi
+		run_target_cmd "$@"
+		;;
+	turnip|zink|panvk-zink)
+		VK_ICD="$(resolve_vk_icd "$ACTIVE_BACKEND" || true)"
+		if [ "$ACTIVE_BACKEND" = "panvk-zink" ] && [ -z "$VK_ICD" ] && [ "$OPT_DRY_RUN" -ne 1 ]; then
+			printf 'gpu: no PanVK ICD manifest found (stage ~/.local/opt/panvk/panfrost_icd.aarch64.json or set GPU_PANVK_ICD/GPU_VK_ICD)\n' >&2
+			exit 1
+		fi
+		unset LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE TU_DEBUG MESA_EXTENSION_OVERRIDE \
+		      MESA_GL_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE MESA_NO_ERROR VTEST_SOCKET_NAME
+		if [ -n "$VK_ICD" ]; then
+			export VK_ICD_FILENAMES="$VK_ICD"
+			export VK_DRIVER_FILES="$VK_ICD"
+			[ "$ACTIVE_BACKEND" = "panvk-zink" ] && apply_panvk_wsi_shims "$VK_ICD"
+		elif [ "$ACTIVE_BACKEND" = "panvk-zink" ]; then
+			unset VK_ICD_FILENAMES VK_DRIVER_FILES
+		fi
 		export GALLIUM_DRIVER="zink"
 		export MESA_LOADER_DRIVER_OVERRIDE="zink"
+		export EGL_LOG_LEVEL="${EGL_LOG_LEVEL:-fatal}"
 		[ "$ACTIVE_BACKEND" = "turnip" ] && export TU_DEBUG="${TU_DEBUG:-noconform}"
 		compose_chromium_flags "$ACTIVE_BACKEND"
 		if [ "$OPT_DRY_RUN" -eq 1 ]; then
@@ -675,8 +773,12 @@ case "$ACTIVE_BACKEND" in
 		fi
 		run_target_cmd "$@"
 		;;
-	*)
+	auto|virgl)
 		ACTIVE_BACKEND="virgl"
+		;;
+	*)
+		printf 'gpu: unknown profile/backend: %s\n' "$ACTIVE_BACKEND" >&2
+		exit 2
 		;;
 esac
 
