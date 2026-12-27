@@ -146,6 +146,9 @@ fi
 # Ensure common non-symlink scripts in ~/bin and boot scripts have owner +x
 for _f in "$HOME/bin"/*; do
 	[ -f "$_f" ] && [ ! -L "$_f" ] || continue
+	case "$_f" in
+		*.md) continue ;;
+	esac
 	chmod u+x "$_f"
 done
 [ -f "$HOME/.termux/boot/start-sshd" ] && chmod u+x "$HOME/.termux/boot/start-sshd" 2>/dev/null || :
