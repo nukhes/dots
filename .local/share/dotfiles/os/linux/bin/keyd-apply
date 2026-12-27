@@ -1,0 +1,131 @@
+#!/bin/sh
+# keyd-apply: Idempotent POSIX deployer for ~/.config/keyd/default.conf -> /etc/keyd/default.conf.
+# Linux platform overlay helper (no-op on NixOS where keyd is managed declaratively).
+
+set -eu
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.local/lib/sh/env.sh" ] && . "$HOME/.local/lib/sh/env.sh"
+
+SCRIPT_NAME="$(basename -- "$0")"
+SRC_CONF="${KEYD_SRC_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/keyd/default.conf}"
+DST_CONF="${KEYD_DST_CONF:-/etc/keyd/default.conf}"
+OPT_DRY_RUN=0
+OPT_CHECK_ONLY=0
+OPT_RELOAD=1
+
+log() { printf '%s: %s\n' "$SCRIPT_NAME" "$1"; }
+warn() { printf '%s: warning: %s\n' "$SCRIPT_NAME" "$1" >&2; }
+die() { printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+Usage: $SCRIPT_NAME [OPTIONS]
+
+Validate and deploy $SRC_CONF to $DST_CONF, then reload keyd if active.
+
+Options:
+  --check        Validate $SRC_CONF without modifying $DST_CONF
+  --dry-run      Show actions without modifying system files
+  --no-reload    Skip reloading the keyd daemon after updating $DST_CONF
+  -h, --help     Show this help message
+EOF
+}
+
+run_priv() {
+	if [ "$(id -u)" -eq 0 ]; then
+		"$@"
+	elif command -v doas >/dev/null 2>&1; then
+		doas "$@"
+	elif command -v sudo >/dev/null 2>&1; then
+		sudo "$@"
+	else
+		die "root privileges (doas/sudo) required to update $DST_CONF"
+	fi
+}
+
+validate_conf() {
+	[ -r "$SRC_CONF" ] || die "source config not readable: $SRC_CONF"
+	grep -q '^\[ids\]' "$SRC_CONF" || die "missing [ids] section in $SRC_CONF"
+	grep -q '^\[main\]' "$SRC_CONF" || die "missing [main] section in $SRC_CONF"
+	if command -v keyd >/dev/null 2>&1; then
+		if keyd check "$SRC_CONF" >/dev/null 2>&1; then
+			log "validated $SRC_CONF via 'keyd check'"
+		else
+			# Older keyd releases may not support 'check'; distinguish syntax errors
+			_vc_out="$(keyd check "$SRC_CONF" 2>&1 || true)"
+			case "$_vc_out" in
+				*[Ee][Rr][Rr][Oo][Rr]*|*[Ii]nvalid*|*[Ss]yntax*)
+					die "keyd check failed for $SRC_CONF: $_vc_out"
+					;;
+			esac
+		fi
+	fi
+}
+
+reload_keyd() {
+	[ "$OPT_RELOAD" -eq 1 ] || return 0
+	command -v keyd >/dev/null 2>&1 || return 0
+	if [ "$OPT_DRY_RUN" -eq 1 ]; then
+		log "[dry-run] reload keyd"
+		return 0
+	fi
+	if run_priv keyd reload >/dev/null 2>&1; then
+		log "reloaded keyd daemon"
+	elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet keyd 2>/dev/null; then
+		run_priv systemctl reload-or-restart keyd
+		log "restarted keyd via systemd"
+	elif command -v rc-service >/dev/null 2>&1 && rc-service keyd status >/dev/null 2>&1; then
+		run_priv rc-service keyd restart
+		log "restarted keyd via OpenRC"
+	else
+		warn "config deployed to $DST_CONF, but keyd daemon is not currently running (enable via systemd or OpenRC)"
+	fi
+}
+
+main() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--check)     OPT_CHECK_ONLY=1; shift ;;
+			--dry-run)   OPT_DRY_RUN=1; shift ;;
+			--no-reload) OPT_RELOAD=0; shift ;;
+			-h|--help)   usage; exit 0 ;;
+			*)           die "unknown option: $1" ;;
+		esac
+	done
+
+	_os="$(dots_detect_os 2>/dev/null || uname -s | tr '[:upper:]' '[:lower:]')"
+	case "$_os" in
+		nixos)
+			log "NixOS detected: manage keyd declaratively (reference $SRC_CONF via services.keyd)"
+			exit 0
+			;;
+		linux) ;;
+		*)
+			die "keyd is only supported on Linux (detected: $_os)"
+			;;
+	esac
+
+	validate_conf
+	[ "$OPT_CHECK_ONLY" -eq 1 ] && exit 0
+
+	if [ -r "$DST_CONF" ] && cmp -s "$SRC_CONF" "$DST_CONF"; then
+		log "$DST_CONF is already up to date"
+		exit 0
+	fi
+
+	if [ "$OPT_DRY_RUN" -eq 1 ]; then
+		log "[dry-run] install -m 0644 $SRC_CONF -> $DST_CONF"
+		reload_keyd
+		exit 0
+	fi
+
+	_dst_dir="$(dirname -- "$DST_CONF")"
+	run_priv mkdir -p "$_dst_dir"
+	run_priv cp "$SRC_CONF" "$DST_CONF"
+	run_priv chmod 0644 "$DST_CONF"
+	log "deployed $SRC_CONF -> $DST_CONF"
+	reload_keyd
+}
+
+main "$@"

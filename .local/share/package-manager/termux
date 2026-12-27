@@ -39,6 +39,7 @@ ca-certificates
 mosh
 neovim
 tmux
+zellij
 git
 ripgrep
 silversearcher-ag
@@ -61,7 +62,7 @@ zathura
 zathura-pdf-mupdf
 thunar
 thunar-archive-plugin
-file-roller
+xarchiver
 tumbler
 gvfs
 xdg-utils

@@ -1217,7 +1217,7 @@ check_session_and_audio() {
 
     # Live orphan & wedged process detector (parses full args, never truncated comm!)
     if [ "$SESSION_ACTIVE" -eq 0 ]; then
-        _csa_orph="$(ps -eo pid=,ppid=,args= 2>/dev/null | awk '$2 == 1 && ($3 ~ /(^|\/)(dbus-daemon|gnome-keyring-daemon|gvfsd|termux-api|pulseaudio|virgl_test_server_android|virgl_test_server|dwm|slstatus|termux-clip|chromedriver)$/) { sub(/^.*\//, "", $3); cnt[$3]++ } END { for (k in cnt) printf "%s(%d) ", k, cnt[k] }' | sed 's/ $//')"
+        _csa_orph="$(ps -eo pid=,ppid=,args= 2>/dev/null | awk '$2 == 1 && ($3 ~ /(^|\/)(dbus-daemon|gnome-keyring-daemon|gvfsd|tumblerd|termux-api|pulseaudio|virgl_test_server_android|virgl_test_server|dwm|slstatus|termux-clip|chromedriver)$/) { sub(/^.*\//, "", $3); cnt[$3]++ } END { for (k in cnt) printf "%s(%d) ", k, cnt[k] }' | sed 's/ $//')"
         if [ -n "$_csa_orph" ]; then
             report_warn "Orphaned PPID=1 daemon process(es) running while session is stopped: $_csa_orph" \
                 "Clean orphans to preserve RAM and Android PPK process budget"
@@ -1348,7 +1348,8 @@ check_session_and_audio() {
             grep -q 'X11 preferences apply failed' "$_csa_log" 2>/dev/null && _l_iss="${_l_iss:+$_l_iss; }X11 prefs apply failed"
             grep -qE '0x8d56|VTEST_CLIENT_ERROR' "$_csa_log" 2>/dev/null && _l_iss="${_l_iss:+$_l_iss; }VirGL 0x8d56 error"
             grep -q 'A connection to the bus can' "$_csa_log" 2>/dev/null && _l_iss="${_l_iss:+$_l_iss; }D-Bus teardown error"
-            _erresc_cnt="$(grep -c '^erresc:' "$_csa_log" 2>/dev/null || printf '0')"
+            _erresc_cnt="$(grep -c '^erresc:' "$_csa_log" 2>/dev/null || true)"
+            _erresc_cnt="${_erresc_cnt:-0}"
             [ "${_erresc_cnt:-0}" -gt 50 ] && report_info "Last session.log had $_erresc_cnt st erresc: lines (will clear on next session with patched st)"
             if [ -n "$_l_iss" ]; then
                 report_info "Historical session.log signatures (from prior session): $_l_iss"
@@ -1666,12 +1667,114 @@ PYEOF
         fi
     fi
 
-    # 7.4 Thunar XML validation (only if Thunar is installed)
-    if command -v thunar >/dev/null 2>&1 && [ -r "$DOC_XDG_CONFIG_HOME/Thunar/uca.xml" ] && command -v python3 >/dev/null 2>&1; then
-        if python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$DOC_XDG_CONFIG_HOME/Thunar/uca.xml" 2>/dev/null; then
-            report_pass "Thunar custom actions XML valid ($DOC_XDG_CONFIG_HOME/Thunar/uca.xml)"
+    if command -v zellij >/dev/null 2>&1 && [ -r "$DOC_XDG_CONFIG_HOME/zellij/config.kdl" ]; then
+        _zj_out="$(run_with_timeout 5 zellij --config "$DOC_XDG_CONFIG_HOME/zellij/config.kdl" setup --check 2>&1 || true)"
+        if printf '%s\n' "$_zj_out" | grep -qiE 'error|invalid|failed to parse|cannot parse'; then
+            report_fail "Zellij config check reported errors ($DOC_XDG_CONFIG_HOME/zellij/config.kdl)" \
+                "Run: zellij setup --check"
         else
-            report_fail "Malformed XML in $DOC_XDG_CONFIG_HOME/Thunar/uca.xml"
+            report_pass "Zellij config verified ($DOC_XDG_CONFIG_HOME/zellij/config.kdl)"
+        fi
+    fi
+
+    # 7.4 Thunar + Xarchiver + Tumbler + GVFS integration (only if Thunar is installed)
+    if command -v thunar >/dev/null 2>&1; then
+        if [ -r "$DOC_XDG_CONFIG_HOME/Thunar/uca.xml" ] && command -v python3 >/dev/null 2>&1; then
+            if python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$DOC_XDG_CONFIG_HOME/Thunar/uca.xml" 2>/dev/null; then
+                report_pass "Thunar custom actions XML valid ($DOC_XDG_CONFIG_HOME/Thunar/uca.xml)"
+            else
+                report_fail "Malformed XML in $DOC_XDG_CONFIG_HOME/Thunar/uca.xml"
+            fi
+        fi
+        _th_xml="$DOC_XDG_CONFIG_HOME/xfce4/xfconf/xfce-perchannel-xml/thunar.xml"
+        if [ -r "$_th_xml" ] && command -v python3 >/dev/null 2>&1; then
+            if python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$_th_xml" 2>/dev/null; then
+                report_pass "Thunar xfconf XML valid ($_th_xml)"
+            else
+                report_fail "Malformed XML in $_th_xml"
+            fi
+        fi
+
+        # Xarchiver + thunar-archive-plugin (.tap) integration
+        if command -v xarchiver >/dev/null 2>&1; then
+            _xa_tap=""
+            for _td in \
+                "$SYS_PREFIX/libexec/thunar-archive-plugin" \
+                "$SYS_PREFIX/lib/thunar-archive-plugin" \
+                /usr/libexec/thunar-archive-plugin \
+                /usr/lib/thunar-archive-plugin \
+                /usr/lib/*/thunar-archive-plugin \
+                /usr/local/libexec/thunar-archive-plugin \
+                /run/current-system/sw/libexec/thunar-archive-plugin; do
+                if [ -x "$_td/xarchiver.tap" ]; then
+                    _xa_tap="$_td/xarchiver.tap"
+                    break
+                fi
+            done
+            if [ -n "$_xa_tap" ] && find_desktop_file "xarchiver.desktop" >/dev/null 2>&1; then
+                report_pass "Thunar archive integration ready (xarchiver + $_xa_tap)"
+            else
+                report_warn "xarchiver installed but xarchiver.tap or xarchiver.desktop missing" \
+                    "Ensure thunar-archive-plugin and xarchiver are properly installed"
+            fi
+        else
+            report_warn "Thunar installed without xarchiver (archive context menu / MIME handler unavailable)" \
+                "Run: ~/bin/bootstrap.sh"
+        fi
+
+        # Tumbler D-Bus thumbnailer service + XDG config
+        _tb_svc=""
+        for _dd in "$DOC_XDG_DATA_HOME/dbus-1/services" "$SYS_PREFIX/share/dbus-1/services" /usr/share/dbus-1/services /usr/local/share/dbus-1/services /run/current-system/sw/share/dbus-1/services; do
+            if [ -r "$_dd/org.xfce.Tumbler.Thumbnailer1.service" ]; then
+                _tb_svc="$_dd/org.xfce.Tumbler.Thumbnailer1.service"
+                break
+            fi
+        done
+        if [ -n "$_tb_svc" ] && [ -r "$DOC_XDG_CONFIG_HOME/tumbler/tumbler.rc" ]; then
+            report_pass "Tumbler thumbnailer service & config ready ($DOC_XDG_CONFIG_HOME/tumbler/tumbler.rc)"
+        elif [ -n "$_tb_svc" ]; then
+            report_warn "Tumbler D-Bus service found but ~/.config/tumbler/tumbler.rc is missing"
+        else
+            report_warn "Tumbler D-Bus service (org.xfce.Tumbler.Thumbnailer1) not found" \
+                "Install tumbler for Thunar thumbnails"
+        fi
+
+        # GVFS D-Bus daemon service + GIO module
+        _gv_svc=""
+        for _dd in "$DOC_XDG_DATA_HOME/dbus-1/services" "$SYS_PREFIX/share/dbus-1/services" /usr/share/dbus-1/services /usr/local/share/dbus-1/services /run/current-system/sw/share/dbus-1/services; do
+            if [ -r "$_dd/org.gtk.vfs.Daemon.service" ]; then
+                _gv_svc="$_dd/org.gtk.vfs.Daemon.service"
+                break
+            fi
+        done
+        _gv_mod=""
+        for _gd in "$SYS_PREFIX/lib/gio/modules" /usr/lib/gio/modules /usr/lib64/gio/modules /usr/lib/*/gio/modules /usr/local/lib/gio/modules /run/current-system/sw/lib/gio/modules; do
+            if [ -f "$_gd/libgvfsdbus.so" ]; then
+                _gv_mod="$_gd/libgvfsdbus.so"
+                break
+            fi
+        done
+        if [ -n "$_gv_svc" ] && [ -n "$_gv_mod" ]; then
+            report_pass "GVFS D-Bus daemon & GIO module ready ($_gv_mod)"
+        else
+            report_warn "GVFS incomplete (dbus=${_gv_svc:-missing}, gio=${_gv_mod:-missing})" \
+                "Install gvfs for Thunar trash://, archive://, and remote mounts"
+        fi
+    fi
+
+    # 7.4b Linux keyd remap config audit (only on non-Termux Linux)
+    if [ "$HOST_FAMILY" = "linux" ] && [ -r "$DOC_XDG_CONFIG_HOME/keyd/default.conf" ]; then
+        if [ -x "$HOME_BIN/keyd-apply" ] && "$HOME_BIN/keyd-apply" --check >/dev/null 2>&1; then
+            if [ -r /etc/keyd/default.conf ] && cmp -s "$DOC_XDG_CONFIG_HOME/keyd/default.conf" /etc/keyd/default.conf; then
+                report_pass "keyd config valid and deployed at /etc/keyd/default.conf"
+            elif [ "$HOST_PLATFORM" = "nixos" ]; then
+                report_pass "keyd config valid at $DOC_XDG_CONFIG_HOME/keyd/default.conf (NixOS declarative)"
+            else
+                report_warn "keyd config valid locally but /etc/keyd/default.conf differs or is absent" \
+                    "Run: ~/bin/keyd-apply"
+            fi
+        elif [ -r "$DOC_XDG_CONFIG_HOME/keyd/default.conf" ]; then
+            report_warn "keyd config check failed for $DOC_XDG_CONFIG_HOME/keyd/default.conf"
         fi
     fi
 

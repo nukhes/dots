@@ -150,6 +150,12 @@ for _f in "$HOME/bin"/*; do
 done
 [ -f "$HOME/.termux/boot/start-sshd" ] && chmod u+x "$HOME/.termux/boot/start-sshd" 2>/dev/null || :
 
+# Linux (non-NixOS): deploy keyd remap config if keyd is installed
+if [ "$DISTRO" != "termux" ] && [ "$DISTRO" != "nixos" ] && [ -x "$HOME/bin/keyd-apply" ] && command -v keyd >/dev/null 2>&1; then
+	log "keyd (/etc/keyd/default.conf)"
+	"$HOME/bin/keyd-apply" || warn "keyd-apply skipped or failed (run '~/bin/keyd-apply' manually with doas/sudo)"
+fi
+
 # Termux/Android Mali GPU: install isolated PanVK kbase driver + X11 WSI shims
 install_termux_panvk() {
 	[ "$DISTRO" = "termux" ] || return 0

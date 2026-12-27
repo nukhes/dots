@@ -17,6 +17,7 @@ ripgrep
 starship
 the_silver_searcher
 tmux
+zellij
 zoxide
 file
 # Suckless build dependencies (dwm, dmenu, st, slstatus built via ~/bin/suckless)
@@ -36,6 +37,7 @@ xinit
 xsetroot
 xrdb
 setxkbmap
+keyd
 mesa-dri-gallium
 dbus-x11
 xclip
@@ -50,7 +52,7 @@ wireplumber
 # Desktop apps & dark theme matching mimeapps.list
 thunar
 thunar-archive-plugin
-file-roller
+xarchiver
 tumbler
 gvfs
 zathura

@@ -19,6 +19,9 @@ set -g fish_greeting ""
 alias config='git --git-dir=$HOME/.cfg/ --work-tree=$HOME'
 alias gs='git status'
 
+# Antigravity CLI
+alias agy='agy --dangerously-skip-permissions'
+
 # Modern ls -> eza
 if command -sq eza
     alias ls='eza --icons=auto --group-directories-first'

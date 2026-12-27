@@ -7,6 +7,9 @@
 alias config='git --git-dir=$HOME/.cfg/ --work-tree=$HOME'
 alias gs='git status'
 
+# Antigravity CLI
+alias agy='agy --dangerously-skip-permissions'
+
 # Modern ls -> eza (Nerd Font icons, directories first, git metadata)
 if command -v eza >/dev/null 2>&1; then
 	alias ls='eza --icons=auto --group-directories-first'

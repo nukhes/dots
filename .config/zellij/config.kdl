@@ -1,0 +1,31 @@
+// ~/.config/zellij/config.kdl
+// Portable Zellij terminal workspace configuration aligned with the dotfiles
+// palette (#1a1b26 dark surface + #7b2cbf royal purple accent + BlexMono Nerd Font)
+// and wired to the cross-platform ~/bin/clip clipboard bridge.
+
+theme "dots"
+default_layout "compact"
+pane_frames false
+simplified_ui false
+mouse_mode true
+scroll_buffer_size 10000
+copy_command "clip copy"
+copy_on_select true
+show_startup_tips false
+show_release_notes false
+
+themes {
+    dots {
+        bg "#24283b"
+        fg "#eeeeee"
+        red "#f7768e"
+        green "#9ece6a"
+        blue "#7aa2f7"
+        yellow "#e0af68"
+        magenta "#7b2cbf"
+        orange "#ff9e64"
+        cyan "#7dcfff"
+        black "#1a1b26"
+        white "#c0caf5"
+    }
+}

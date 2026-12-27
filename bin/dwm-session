@@ -15,7 +15,22 @@ fi
 
 HOST_OS="linux"
 command -v dots_detect_os >/dev/null 2>&1 && HOST_OS="$(dots_detect_os)"
+SYS_PREFIX="/usr"
+command -v dots_detect_prefix >/dev/null 2>&1 && SYS_PREFIX="$(dots_detect_prefix)"
 RT_DIR="${XDG_RUNTIME_DIR:-}"
+
+# Ensure XDG_DATA_DIRS exposes system D-Bus services (gvfs, tumbler), MIME & desktop entries
+case ":${XDG_DATA_DIRS:-}:" in
+	*":${SYS_PREFIX}/share:"*) ;;
+	"::") export XDG_DATA_DIRS="${SYS_PREFIX}/share:/usr/local/share:/usr/share" ;;
+	*)    export XDG_DATA_DIRS="${SYS_PREFIX}/share:${XDG_DATA_DIRS}" ;;
+esac
+
+# Avoid spawning failing gvfsd-fuse workers when /dev/fuse is unavailable (e.g. Android/containers)
+# while preserving native GIO/GVFS D-Bus backends (trash://, archive://, sftp://, recent://).
+if [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ]; then
+	export GVFS_DISABLE_FUSE="${GVFS_DISABLE_FUSE:-1}"
+fi
 
 export XDG_SESSION_TYPE="x11"
 export XDG_CURRENT_DESKTOP="dwm"

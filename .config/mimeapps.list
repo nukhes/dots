@@ -43,28 +43,28 @@ audio/aac=mpv.desktop
 audio/webm=mpv.desktop
 audio/opus=mpv.desktop
 
-# Archives (File Roller + thunar-archive-plugin)
-application/zip=org.gnome.FileRoller.desktop
-application/x-zip-compressed=org.gnome.FileRoller.desktop
-application/x-tar=org.gnome.FileRoller.desktop
-application/gzip=org.gnome.FileRoller.desktop
-application/x-gzip=org.gnome.FileRoller.desktop
-application/x-compressed-tar=org.gnome.FileRoller.desktop
-application/x-bzip=org.gnome.FileRoller.desktop
-application/x-bzip2=org.gnome.FileRoller.desktop
-application/x-bzip-compressed-tar=org.gnome.FileRoller.desktop
-application/x-xz=org.gnome.FileRoller.desktop
-application/x-xz-compressed-tar=org.gnome.FileRoller.desktop
-application/zstd=org.gnome.FileRoller.desktop
-application/x-zstd-compressed-tar=org.gnome.FileRoller.desktop
-application/x-7z-compressed=org.gnome.FileRoller.desktop
-application/x-7z-compressed-tar=org.gnome.FileRoller.desktop
-application/vnd.rar=org.gnome.FileRoller.desktop
-application/x-rar=org.gnome.FileRoller.desktop
-application/x-rar-compressed=org.gnome.FileRoller.desktop
-application/x-deb=org.gnome.FileRoller.desktop
-application/vnd.debian.binary-package=org.gnome.FileRoller.desktop
-application/java-archive=org.gnome.FileRoller.desktop
+# Archives (Xarchiver + thunar-archive-plugin)
+application/zip=xarchiver.desktop
+application/x-zip-compressed=xarchiver.desktop
+application/x-tar=xarchiver.desktop
+application/gzip=xarchiver.desktop
+application/x-gzip=xarchiver.desktop
+application/x-compressed-tar=xarchiver.desktop
+application/x-bzip=xarchiver.desktop
+application/x-bzip2=xarchiver.desktop
+application/x-bzip-compressed-tar=xarchiver.desktop
+application/x-xz=xarchiver.desktop
+application/x-xz-compressed-tar=xarchiver.desktop
+application/zstd=xarchiver.desktop
+application/x-zstd-compressed-tar=xarchiver.desktop
+application/x-7z-compressed=xarchiver.desktop
+application/x-7z-compressed-tar=xarchiver.desktop
+application/vnd.rar=xarchiver.desktop
+application/x-rar=xarchiver.desktop
+application/x-rar-compressed=xarchiver.desktop
+application/x-deb=xarchiver.desktop
+application/vnd.debian.binary-package=xarchiver.desktop
+application/java-archive=xarchiver.desktop
 
 # Text & Source Code (Neovim inside st)
 text/plain=st-nvim.desktop

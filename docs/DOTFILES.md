@@ -57,7 +57,7 @@ Arquivos materializados diretamente por `config checkout -f` em **qualquer** Uni
 - **Deployer e bootstrap:** [`bin/dots-apply`](../bin/dots-apply), [`bin/bootstrap.sh`](../bin/bootstrap.sh).
 - **Shells & CLI modernos:** [`.profile`](../.profile), [`.zprofile`](../.zprofile), [`.bashrc`](../.bashrc), [`.zshrc`](../.zshrc), [`.aliases`](../.aliases), [`.local/lib/sh/interactive.sh`](../.local/lib/sh/interactive.sh), [`.config/fish/config.fish`](../.config/fish/config.fish), [`.config/starship.toml`](../.config/starship.toml), [`.config/bat/config`](../.config/bat/config) — ambiente via `env.sh`, aliases modernos com fallback (`eza`, `bat`, `fd`, `fzf`, `zoxide` drop-in para `cd`) e prompt Starship agnóstico de shell.
 - **Adapters multiplataforma:** [`bin/clip`](../bin/clip), [`bin/dots-doctor`](../bin/dots-doctor), [`bin/dwm-session`](../bin/dwm-session), [`bin/gpu-stack`](../bin/gpu-stack), [`bin/gpu`](../bin/gpu), [`bin/dmenu_run`](../bin/dmenu_run), [`bin/xdg-open`](../bin/xdg-open), [`bin/suckless`](../bin/suckless), [`bin/dmenu-files`](../bin/dmenu-files), [`bin/termux-clip`](../bin/termux-clip).
-- **Configs portáveis 1× (sem constantes de dispositivo):** [`.Xresources`](../.Xresources), [`.config/gpu/apps.conf`](../.config/gpu/apps.conf), [`.config/fontconfig/fonts.conf`](../.config/fontconfig/fonts.conf), [`.gitconfig`](../.gitconfig), [`.tmux.conf`](../.tmux.conf), [`.xinitrc`](../.xinitrc), [`.gtkrc-2.0`](../.gtkrc-2.0), GTK3/4, Neovim, Zathura, Thunar, XFCE, `mpv`, `mimeapps.list`, `.desktop` entries e fontes vendorizadas em `src/suckless/`.
+- **Configs portáveis 1× (sem constantes de dispositivo):** [`.Xresources`](../.Xresources), [`.config/gpu/apps.conf`](../.config/gpu/apps.conf), [`.config/fontconfig/fonts.conf`](../.config/fontconfig/fonts.conf), [`.gitconfig`](../.gitconfig), [`.tmux.conf`](../.tmux.conf), [`.config/zellij/config.kdl`](../.config/zellij/config.kdl), [`.xinitrc`](../.xinitrc), [`.gtkrc-2.0`](../.gtkrc-2.0), GTK3/4, Neovim, Zathura, Thunar (+ Xarchiver, Tumbler e GVFS), XFCE, `mpv`, `mimeapps.list`, `.desktop` entries e fontes vendorizadas em `src/suckless/`.
 
 ### Camada 2 — Platform Overlays (rastreada em `~/.local/share/dotfiles/os/<família>/`)
 Arquivos específicos de plataforma ficam **armazenados fora dos seus destinos finais** dentro de `~/.local/share/dotfiles/os/` e só são ligados em `$HOME` via symlinks quando [`~/bin/dots-apply`](../bin/dots-apply) detecta a família de SO correspondente:
@@ -65,7 +65,7 @@ Arquivos específicos de plataforma ficam **armazenados fora dos seus destinos f
 | Overlay | Família Alvo | Conteúdo Isolado |
 | :--- | :--- | :--- |
 | `os/termux/` | Termux / Android | `.config/pulse/{client.conf,daemon.conf,default.pa}`, `.config/termux-x11/{base.conf,profiles/*.conf}`, `.termux/{termux.properties,boot/start-sshd}`, `.Xresources.platform` (`rgba=none`), `.config/fontconfig/conf.d/90-tablet-no-subpixel.conf`, `bin/{termux-dwm.sh,termux-x11-prefs,termux-doctor.sh,termux-steroids.sh}` |
-| `os/linux/` | Linux desktop / Alpine / NixOS | `.Xresources.platform` (baseline 1×: `Xft.dpi: 96`, `Xcursor.size: 24`) |
+| `os/linux/` | Linux desktop / Alpine / NixOS | `.Xresources.platform` (baseline 1×: `Xft.dpi: 96`, `Xcursor.size: 24`), `.config/keyd/default.conf` (CapsLock `overload(control, esc)` + camada Vim ao segurar Espaço), `bin/keyd-apply` |
 | `os/bsd/` | FreeBSD / OpenBSD / NetBSD / DragonFly | `.Xresources.platform` (baseline 1×: `Xft.dpi: 96`, `Xcursor.size: 24`) |
 
 **Por que isso funciona perfeitamente com bare Git?**
