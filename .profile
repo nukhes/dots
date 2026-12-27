@@ -4,6 +4,9 @@ if [ -r "$HOME/.local/lib/sh/env.sh" ]; then
 	dots_init_env
 fi
 
+# Interactive POSIX sh (dash/ash/ksh) automatically sources $ENV
+[ -z "${ENV:-}" ] && [ -r "$HOME/.local/lib/sh/interactive.sh" ] && export ENV="$HOME/.local/lib/sh/interactive.sh"
+
 [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/shell/local.sh" ] && . "${XDG_CONFIG_HOME:-$HOME/.config}/shell/local.sh"
 
 # On Linux/BSD/macOS login bash shells, source ~/.bashrc once if interactive

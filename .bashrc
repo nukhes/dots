@@ -7,5 +7,5 @@ if [ -r "$HOME/.local/lib/sh/env.sh" ]; then
 	dots_init_env
 fi
 
-[ -r "$HOME/.aliases" ] && . "$HOME/.aliases"
+[ -r "$HOME/.local/lib/sh/interactive.sh" ] && . "$HOME/.local/lib/sh/interactive.sh"
 [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/shell/local.sh" ] && . "${XDG_CONFIG_HOME:-$HOME/.config}/shell/local.sh"

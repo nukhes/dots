@@ -1,6 +1,100 @@
+# ~/.aliases
+# Portable POSIX-compatible aliases and interactive helpers.
+# Every modern CLI replacement is guarded with `command -v` so shells degrade
+# gracefully on minimal hosts without breaking standard commands.
+
+# Dotfiles & Git
 alias config='git --git-dir=$HOME/.cfg/ --work-tree=$HOME'
-alias ll='ls -lah'
 alias gs='git status'
+
+# Modern ls -> eza (Nerd Font icons, directories first, git metadata)
+if command -v eza >/dev/null 2>&1; then
+	alias ls='eza --icons=auto --group-directories-first'
+	alias l='eza -l --icons=auto --group-directories-first --git'
+	alias la='eza -a --icons=auto --group-directories-first'
+	alias ll='eza -la --icons=auto --group-directories-first --git --header'
+	alias lt='eza --tree --level=2 --icons=auto --group-directories-first'
+	alias lta='eza -a --tree --level=2 --icons=auto --group-directories-first'
+	alias llt='eza -la --tree --level=2 --icons=auto --group-directories-first --git'
+else
+	alias ll='ls -lah'
+fi
+
+# Modern cat -> bat (handles Debian/Ubuntu `batcat` naming too)
+_dots_bat=""
+if command -v bat >/dev/null 2>&1; then
+	_dots_bat="bat"
+elif command -v batcat >/dev/null 2>&1; then
+	_dots_bat="batcat"
+	alias bat='batcat'
+fi
+if [ -n "$_dots_bat" ]; then
+	alias cat="$_dots_bat --paging=never"
+	alias catp="$_dots_bat --style=plain --paging=never"
+fi
+
+# Modern find -> fd (handles Debian/Ubuntu `fdfind` naming too)
+_dots_fd=""
+if command -v fd >/dev/null 2>&1; then
+	_dots_fd="fd"
+elif command -v fdfind >/dev/null 2>&1; then
+	_dots_fd="fdfind"
+	alias fd='fdfind'
+fi
+if [ -n "$_dots_fd" ]; then
+	alias find="$_dots_fd"
+	alias fda="$_dots_fd --hidden --no-ignore"
+fi
+
+# Modern cd -> zoxide convenience aliases (pairs with `zoxide init --cmd cd`)
+if command -v zoxide >/dev/null 2>&1; then
+	alias z='cd'
+	alias zi='cdi'
+fi
+
+# Fuzzy finder -> fzf aliases & interactive preview helper
+if command -v fzf >/dev/null 2>&1; then
+	if [ -n "$_dots_bat" ] && command -v eza >/dev/null 2>&1; then
+		_dots_fzf_preview="if [ -d {} ]; then eza --tree --level=2 --icons=always --color=always -- {}; else $_dots_bat --color=always --style=numbers --line-range=:300 -- {}; fi"
+	elif [ -n "$_dots_bat" ]; then
+		_dots_fzf_preview="if [ -d {} ]; then ls -la -- {}; else $_dots_bat --color=always --style=numbers --line-range=:300 -- {}; fi"
+	elif command -v eza >/dev/null 2>&1; then
+		_dots_fzf_preview="if [ -d {} ]; then eza --tree --level=2 --icons=always --color=always -- {}; else head -n 200 -- {}; fi"
+	else
+		_dots_fzf_preview="if [ -d {} ]; then ls -la -- {}; else head -n 200 -- {}; fi"
+	fi
+
+	alias f='fzf'
+	alias fp="fzf --preview '$_dots_fzf_preview'"
+
+	fe() {
+		_fe_bat=""
+		if command -v bat >/dev/null 2>&1; then
+			_fe_bat="bat"
+		elif command -v batcat >/dev/null 2>&1; then
+			_fe_bat="batcat"
+		fi
+		if [ -n "$_fe_bat" ] && command -v eza >/dev/null 2>&1; then
+			_fe_prev="if [ -d {} ]; then eza --tree --level=2 --icons=always --color=always -- {}; else $_fe_bat --color=always --style=numbers --line-range=:300 -- {}; fi"
+		elif [ -n "$_fe_bat" ]; then
+			_fe_prev="if [ -d {} ]; then ls -la -- {}; else $_fe_bat --color=always --style=numbers --line-range=:300 -- {}; fi"
+		elif command -v eza >/dev/null 2>&1; then
+			_fe_prev="if [ -d {} ]; then eza --tree --level=2 --icons=always --color=always -- {}; else head -n 200 -- {}; fi"
+		else
+			_fe_prev="if [ -d {} ]; then ls -la -- {}; else head -n 200 -- {}; fi"
+		fi
+		_fe_target="$(fzf --preview "$_fe_prev" "$@")" || {
+			_fe_rc=$?
+			unset _fe_bat _fe_prev _fe_target
+			return "$_fe_rc"
+		}
+		[ -n "$_fe_target" ] && "${EDITOR:-nvim}" -- "$_fe_target"
+		unset _fe_bat _fe_prev _fe_target
+	}
+	unset _dots_fzf_preview
+fi
+
+unset _dots_bat _dots_fd
 
 upd() (
 	_priv=""

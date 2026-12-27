@@ -1,0 +1,7 @@
+# ~/.config/bat/config
+# Global defaults for bat (used directly and via `cat` alias).
+
+--theme="TwoDark"
+--style="numbers,changes,header"
+--italic-text=always
+--paging=auto

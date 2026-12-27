@@ -41,6 +41,9 @@ ripgrep
 silversearcher-ag
 fd
 fzf
+bat
+zoxide
+starship
 openssh
 curl
 file

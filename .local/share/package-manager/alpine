@@ -2,8 +2,10 @@ apk update
 apk upgrade
 apk add <PACKAGES>
 # Core CLI & developer tools
+bat
 ca-certificates
 curl
+eza
 fd
 fzf
 git
@@ -12,8 +14,10 @@ neovim
 openssh
 python3
 ripgrep
+starship
 the_silver_searcher
 tmux
+zoxide
 file
 # Suckless build dependencies (dwm, dmenu, st, slstatus built via ~/bin/suckless)
 build-base
