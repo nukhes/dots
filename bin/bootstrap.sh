@@ -12,7 +12,14 @@ fi
 
 OPT_WITH_AGY="${BOOTSTRAP_INSTALL_AGY:-0}"
 OPT_GEN_SSH="${BOOTSTRAP_GEN_SSH:-0}"
+OPT_WITH_PANVK="${BOOTSTRAP_INSTALL_PANVK:-auto}"
 EXPLICIT_DISTRO=""
+
+# Pinned PanVK kbase driver artifact for Termux/Android Mali GPUs (v6-v14, Valhall v9+)
+PANVK_VERSION="${BOOTSTRAP_PANVK_VERSION:-v27.0.0}"
+PANVK_ASSET_NAME="libvulkan_panfrost-android-aarch64.so"
+PANVK_URL="${BOOTSTRAP_PANVK_URL:-https://github.com/zenithblue-oss/panvk-kbase-android/releases/download/panvk-kbase-${PANVK_VERSION}/${PANVK_ASSET_NAME}}"
+PANVK_SHA256="${BOOTSTRAP_PANVK_SHA256:-96529f74c4e7d2eb0200c557e50c887157823b50ef68b264abf36a5c70f63388}"
 
 log() { printf '\033[1;32m==>\033[0m %s\n' "$1"; }
 warn() { printf 'bootstrap: warning: %s\n' "$1" >&2; }
@@ -25,6 +32,8 @@ Usage: bootstrap.sh [OPTIONS] [DISTRO]
 Bootstrap packages, platform overlays, permissions, and suckless tools.
 
 Options:
+  --with-panvk     Install/refresh PanVK mali_kbase driver in ~/.local/opt/panvk (auto on Termux Mali)
+  --without-panvk  Skip PanVK mali_kbase driver installation on Termux Mali devices
   --with-agy       Opt-in install of Antigravity CLI (Linux/Termux glibc only)
   --gen-ssh-key    Generate ~/.ssh/id_ed25519 interactively if absent
   -h, --help       Show this help message
@@ -65,11 +74,13 @@ detect_distro() {
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--with-agy)    OPT_WITH_AGY=1; shift ;;
-		--gen-ssh-key) OPT_GEN_SSH=1; shift ;;
-		-h|--help)     usage; exit 0 ;;
-		-*)            die "unknown option: $1" ;;
-		*)             EXPLICIT_DISTRO="$1"; shift ;;
+		--with-panvk)    OPT_WITH_PANVK=1; shift ;;
+		--without-panvk) OPT_WITH_PANVK=0; shift ;;
+		--with-agy)      OPT_WITH_AGY=1; shift ;;
+		--gen-ssh-key)   OPT_GEN_SSH=1; shift ;;
+		-h|--help)       usage; exit 0 ;;
+		-*)              die "unknown option: $1" ;;
+		*)               EXPLICIT_DISTRO="$1"; shift ;;
 	esac
 done
 
@@ -138,6 +149,106 @@ for _f in "$HOME/bin"/*; do
 	chmod u+x "$_f"
 done
 [ -f "$HOME/.termux/boot/start-sshd" ] && chmod u+x "$HOME/.termux/boot/start-sshd" 2>/dev/null || :
+
+# Termux/Android Mali GPU: install isolated PanVK kbase driver + X11 WSI shims
+install_termux_panvk() {
+	[ "$DISTRO" = "termux" ] || return 0
+	[ "$OPT_WITH_PANVK" = "0" ] && return 0
+
+	if [ "$OPT_WITH_PANVK" = "auto" ]; then
+		_tp_gpu=""
+		if command -v getprop >/dev/null 2>&1; then
+			_tp_gpu="$(getprop ro.hardware.egl 2>/dev/null | tr '[:upper:]' '[:lower:]') $(getprop ro.hardware.vulkan 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+		fi
+		case "$_tp_gpu" in
+			*mali*) ;;
+			*) return 0 ;;
+		esac
+	fi
+
+	case "$(uname -m 2>/dev/null || printf 'unknown')" in
+		aarch64|arm64) ;;
+		*)
+			warn "skipping PanVK install (unsupported arch: $(uname -m 2>/dev/null || printf unknown))"
+			return 0
+			;;
+	esac
+
+	_tp_prefix="$(dots_detect_prefix 2>/dev/null || printf '%s' "${PREFIX:-/data/data/com.termux/files/usr}")"
+	_tp_dir="$HOME/.local/opt/panvk"
+	_tp_so="$_tp_dir/$PANVK_ASSET_NAME"
+	_tp_icd="$_tp_dir/panfrost_icd.aarch64.json"
+	_tp_shims="$_tp_dir/wsi-shims"
+	mkdir -p "$_tp_dir" "$_tp_shims"
+
+	_tp_need_dl=1
+	if [ -f "$_tp_so" ]; then
+		if [ -n "$PANVK_SHA256" ] && command -v sha256sum >/dev/null 2>&1; then
+			if printf '%s  %s\n' "$PANVK_SHA256" "$_tp_so" | sha256sum -c - >/dev/null 2>&1; then
+				_tp_need_dl=0
+			fi
+		else
+			_tp_need_dl=0
+		fi
+	fi
+
+	if [ "$_tp_need_dl" -eq 1 ]; then
+		if ! command -v curl >/dev/null 2>&1; then
+			warn "skipping PanVK install (curl not found)"
+			return 0
+		fi
+		log "panvk-kbase ($PANVK_VERSION -> $_tp_dir)"
+		_tp_tmp="$(dots_mktemp_dir "bootstrap-panvk" 2>/dev/null || mktemp -d)"
+		_tp_dl="$_tp_tmp/$PANVK_ASSET_NAME"
+		if curl --proto '=https' --tlsv1.2 -fsSL "$PANVK_URL" -o "$_tp_dl"; then
+			if [ -n "$PANVK_SHA256" ] && command -v sha256sum >/dev/null 2>&1; then
+				if ! printf '%s  %s\n' "$PANVK_SHA256" "$_tp_dl" | sha256sum -c - >/dev/null 2>&1; then
+					rm -rf "$_tp_tmp"
+					die "PanVK SHA-256 verification failed for $PANVK_URL"
+				fi
+			fi
+			chmod 0755 "$_tp_dl"
+			mv -f "$_tp_dl" "$_tp_so"
+		else
+			rm -rf "$_tp_tmp"
+			warn "failed to download PanVK artifact ($PANVK_URL); VirGL fallback remains active"
+			return 0
+		fi
+		rm -rf "$_tp_tmp"
+	fi
+
+	# Idempotent ICD manifest pointing to the isolated staging binary
+	cat >"$_tp_icd" <<EOF
+{
+    "ICD": {
+        "api_version": "1.4.363",
+        "library_arch": "64",
+        "library_path": "$_tp_so"
+    },
+    "file_format_version": "1.0.1"
+}
+EOF
+
+	# Versioned XCB/xshmfence symlinks required by Android-built PanVK X11 WSI dlopen()
+	for _tp_pair in \
+		"libxcb.so.1:libxcb.so" \
+		"libxcb-shm.so.0:libxcb-shm.so" \
+		"libxcb-dri3.so.0:libxcb-dri3.so" \
+		"libxcb-present.so.0:libxcb-present.so" \
+		"libxcb-randr.so.0:libxcb-randr.so" \
+		"libxcb-sync.so.1:libxcb-sync.so" \
+		"libxcb-xfixes.so.0:libxcb-xfixes.so" \
+		"libX11-xcb.so.1:libX11-xcb.so" \
+		"libxshmfence.so.1:libxshmfence.so"; do
+		_tp_link="${_tp_pair%%:*}"
+		_tp_tgt="${_tp_prefix}/lib/${_tp_pair#*:}"
+		if [ -e "$_tp_tgt" ]; then
+			ln -sf "$_tp_tgt" "$_tp_shims/$_tp_link"
+		fi
+	done
+}
+
+install_termux_panvk
 
 # Opt-in Antigravity CLI install (only on supported glibc Linux / Termux)
 _agy_cmd="$(command -v agy 2>/dev/null || :)"

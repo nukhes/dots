@@ -945,7 +945,7 @@ check_graphics_stack() {
     _cg_vk_icd="$(printf '%s\n' "$_cg_sum" | sed -n '3p')"
     _cg_virgl_be="$(printf '%s\n' "$_cg_sum" | sed -n '4p')"
     case "$_cg_backend" in
-        virgl|zink|turnip|native)
+        virgl|zink|turnip|panvk|panvk-zink|native)
             report_pass "Resolved GPU stack: backend=$_cg_backend | vulkan=${_cg_vk_dev:-none} | virgl=${_cg_virgl_be:-none}"
             ;;
         swrast)
@@ -971,6 +971,25 @@ check_graphics_stack() {
             printf '%s\n' "$_cg_h_out" | grep -qx 'MESA_NO_ERROR=0' || _cg_h_ok=0
             printf '%s\n' "$_cg_h_out" | grep -qx 'MESA_GL_VERSION_OVERRIDE=4.3COMPAT' || _cg_h_ok=0
             printf '%s\n' "$_cg_h_out" | grep -q 'CHROMIUM_USER_FLAGS=.*--incognito.*--use-angle=gles-egl.*--gpu-rasterization-msaa-sample-count=0' || _cg_h_ok=0
+
+            # Verify PanVK & PanVK-Zink profiles strip VirGL overrides and do not inherit wrapper_icd
+            _cg_fake_icd="$_cg_hdir/panfrost_icd.aarch64.json"
+            printf '{"ICD":{"library_path":"/nonexistent/libvulkan_panfrost.so"}}\n' >"$_cg_fake_icd"
+            _cg_p_out="$(env GALLIUM_DRIVER=virpipe MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture MESA_GL_VERSION_OVERRIDE=4.1COMPAT VK_ICD_FILENAMES="$SYS_PREFIX/share/vulkan/icd.d/wrapper_icd.aarch64.json" GPU_PANVK_ICD="$_cg_fake_icd" "$GPU_BIN" --profile panvk --dry-run chromium-browser 2>/dev/null || true)"
+            _cg_pz_out="$(env GALLIUM_DRIVER=virpipe LIBGL_ALWAYS_SOFTWARE=1 MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture MESA_GL_VERSION_OVERRIDE=4.1COMPAT VK_ICD_FILENAMES="$SYS_PREFIX/share/vulkan/icd.d/wrapper_icd.aarch64.json" GPU_PANVK_ICD="$_cg_fake_icd" "$GPU_BIN" --profile panvk-zink --dry-run chromium-browser 2>/dev/null || true)"
+            printf '%s\n' "$_cg_p_out" | grep -qx 'BACKEND=panvk' || _cg_h_ok=0
+            printf '%s\n' "$_cg_p_out" | grep -qx "VK_ICD_FILENAMES=$_cg_fake_icd" || _cg_h_ok=0
+            printf '%s\n' "$_cg_p_out" | grep -qx 'LIBGL_ALWAYS_SOFTWARE=1' || _cg_h_ok=0
+            printf '%s\n' "$_cg_p_out" | grep -qx 'MESA_EXTENSION_OVERRIDE=' || _cg_h_ok=0
+            printf '%s\n' "$_cg_p_out" | grep -q 'CHROMIUM_USER_FLAGS=.*--use-angle=vulkan.*--enable-features=Vulkan' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx 'BACKEND=panvk-zink' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx "VK_ICD_FILENAMES=$_cg_fake_icd" || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx 'GALLIUM_DRIVER=zink' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx 'MESA_LOADER_DRIVER_OVERRIDE=zink' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx 'LIBGL_ALWAYS_SOFTWARE=' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx 'MESA_EXTENSION_OVERRIDE=' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -qx 'MESA_GL_VERSION_OVERRIDE=' || _cg_h_ok=0
+            printf '%s\n' "$_cg_pz_out" | grep -q 'CHROMIUM_USER_FLAGS=.*--use-angle=gl' || _cg_h_ok=0
             rm -rf "$_cg_hdir"
 
             _cg_t_out="$(GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1 GPU_MODE=turnip "$GPU_BIN" --dry-run chromium-browser 2>/dev/null || true)"
@@ -982,9 +1001,29 @@ check_graphics_stack() {
             printf '%s\n' "$_cg_s_out" | grep -qx 'LIBGL_ALWAYS_SOFTWARE=1' || _cg_h_ok=0
 
             if [ "$_cg_h_ok" -eq 1 ]; then
-                report_pass "gpu multi-backend matrix & hydration override preservation verified (virgl/turnip/native/swrast)"
+                report_pass "gpu multi-backend matrix & hydration override preservation verified (virgl/panvk/panvk-zink/turnip/native/swrast)"
             else
                 report_fail "gpu multi-backend/hydration behavioral probe failed" "Inspect '~/bin/gpu --dry-run chromium-browser'"
+            fi
+
+            # Inspect optional isolated PanVK staging artifact (~/.local/opt/panvk)
+            _cg_panvk_json="$HOME/.local/opt/panvk/panfrost_icd.aarch64.json"
+            if [ -f "$_cg_panvk_json" ]; then
+                _cg_panvk_so="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_cg_panvk_json" | head -n 1)"
+                if [ -n "$_cg_panvk_so" ] && [ -f "$_cg_panvk_so" ]; then
+                    if command -v readelf >/dev/null 2>&1 && readelf -d "$_cg_panvk_so" 2>/dev/null | grep -q 'libc\.so\.6'; then
+                        report_warn "Staged PanVK library is glibc-linked (incompatible with Bionic Termux loader): $_cg_panvk_so"
+                    else
+                        _cg_shim_dir="$HOME/.local/opt/panvk/wsi-shims"
+                        if [ -d "$_cg_shim_dir" ] && [ -e "$_cg_shim_dir/libxcb.so.1" ] && [ -e "$_cg_shim_dir/libxshmfence.so.1" ]; then
+                            report_pass "Staged PanVK Bionic ICD & X11 WSI shims verified: $_cg_panvk_json"
+                        else
+                            report_info "Isolated PanVK staging present: $_cg_panvk_json -> $_cg_panvk_so"
+                        fi
+                    fi
+                else
+                    report_warn "Staged PanVK manifest points to missing library: ${_cg_panvk_so:-empty}"
+                fi
             fi
         else
             _cg_n_out="$("$GPU_BIN" --dry-run chromium-browser 2>/dev/null || true)"
@@ -1109,25 +1148,31 @@ check_live_graphics() {
         _rt() { if command -v dots_run_timeout >/dev/null 2>&1; then dots_run_timeout "$@"; else shift; "$@"; fi; }
         [ -f "$2" ] && [ ! -L "$2" ] && [ -O "$2" ] && . "$2" || { [ -x "$3" ] && eval "$("$3" env)"; }
         _glx_r=""; _glx_a=""; _gg_r=""; _gg_a=""; _egl_r=""
+        _iso=0
+        if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] || [ "${GPU_STACK_SESSION_ISOLATED:-0}" = "1" ]; then
+            case "${GPU_STACK_BACKEND:-}" in
+                virgl|zink|turnip|panvk-zink) _iso=1 ;;
+            esac
+        fi
         if command -v glxinfo >/dev/null 2>&1; then
             _g="$(_rt 5 glxinfo -B 2>/dev/null || true)"
             _glx_r="$(printf "%s\n" "$_g" | sed -n "s/^OpenGL renderer string:[[:space:]]*//p" | head -n 1)"
             _glx_a="$(printf "%s\n" "$_g" | sed -n "s/^[[:space:]]*Accelerated:[[:space:]]*//p" | head -n 1)"
-            if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] && [ -x "$4" ]; then
+            if [ "$_iso" -eq 1 ] && [ -x "$4" ]; then
                 _gg="$(_rt 5 env GPU_VIRGL_NO_AUTOSTART=1 "$4" glxinfo -B 2>/dev/null || true)"
                 _gg_r="$(printf "%s\n" "$_gg" | sed -n "s/^OpenGL renderer string:[[:space:]]*//p" | head -n 1)"
                 _gg_a="$(printf "%s\n" "$_gg" | sed -n "s/^[[:space:]]*Accelerated:[[:space:]]*//p" | head -n 1)"
             fi
         fi
         if command -v eglinfo >/dev/null 2>&1; then
-            if [ "${GPU_STACK_BACKEND:-}" = "virgl" ] && [ -x "$4" ]; then
+            if [ "$_iso" -eq 1 ] && [ -x "$4" ]; then
                 _e="$(_rt 5 env GPU_VIRGL_NO_AUTOSTART=1 "$4" eglinfo -B -p x11 2>/dev/null || true)"
             else
                 _e="$(_rt 5 eglinfo -B -p x11 2>/dev/null || true)"
             fi
             _egl_r="$(printf "%s\n" "$_e" | sed -n "s/^OpenGL ES profile renderer:[[:space:]]*//p" | head -n 1)"
         fi
-        printf "%s\n%s\n%s\n%s\n%s\n%s\n" "${GPU_STACK_BACKEND:-}" "$_glx_r" "$_glx_a" "$_gg_r" "$_gg_a" "$_egl_r"
+        printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n" "${GPU_STACK_BACKEND:-}" "$_glx_r" "$_glx_a" "$_gg_r" "$_gg_a" "$_egl_r" "$_iso"
     ' sh "$_clg_disp" "$_clg_env_file" "$GPU_STACK_BIN" "$GPU_BIN" 2>/dev/null || true)"
 
     _be="$(printf '%s\n' "$_clg_out" | sed -n '1p')"
@@ -1136,8 +1181,9 @@ check_live_graphics() {
     _ggr="$(printf '%s\n' "$_clg_out" | sed -n '4p')"
     _gga="$(printf '%s\n' "$_clg_out" | sed -n '5p')"
     _er="$(printf '%s\n' "$_clg_out" | sed -n '6p')"
+    _iso="$(printf '%s\n' "$_clg_out" | sed -n '7p')"
 
-    if [ "$_be" = "virgl" ]; then
+    if [ "${_iso:-0}" = "1" ]; then
         [ -n "$_gr" ] && [ "${_ga:-no}" != "yes" ] && report_pass "Live base session GLX isolated in software: $_gr" || report_warn "Base session GLX: ${_gr:-failed} (Accelerated=${_ga:-?})"
         [ -n "$_ggr" ] && [ "$_gga" = "yes" ] && report_pass "Live gpu GLX hardware accelerated: $_ggr" || report_fail "Live gpu GLX failed (${_ggr:-none})"
     elif [ -n "$_gr" ]; then

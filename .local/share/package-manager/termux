@@ -21,6 +21,9 @@ xorg-xsetroot
 dbus
 pulseaudio
 gnome-keyring
+libxcb
+libxshmfence
+libandroid-shmem
 mesa
 vulkan-loader-generic
 pipetto-crypto-vulkan-icd-wrapper
