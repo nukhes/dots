@@ -21,9 +21,10 @@ EOF
 # 3. Deploy OS-specific platform overlay (termux | linux | bsd)
 ~/bin/dots-apply --force
 
-# 4. Install OS packages (skipped on NixOS), apply overlay, and build suckless tools
+# 4. Install OS packages (skipped on NixOS), apply overlay, stage PanVK on Termux Mali, and build suckless tools
 ~/bin/bootstrap.sh
 # Optional flags:
+#   ~/bin/bootstrap.sh --without-panvk # Skip PanVK mali_kbase driver staging on Termux Mali
 #   ~/bin/bootstrap.sh --gen-ssh-key   # Interactive ~/.ssh/id_ed25519 generation
 #   ~/bin/bootstrap.sh --with-agy      # Opt-in Antigravity CLI install (glibc Linux/Termux)
 ```

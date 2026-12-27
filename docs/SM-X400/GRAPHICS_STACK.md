@@ -15,11 +15,12 @@ Coletado diretamente no dispositivo (sem suposições):
 | **RAM / Swap** | 5.6 GiB RAM / 4.0 GiB Swap |
 | **OS / Kernel** | Android 16 (SDK 36) / Linux `5.15.189-android13-3-33470412` (`aarch64`, page size 4 KiB) |
 | **GPU** | ARM **Mali-G68** (Valhall, `vendorID=0x13b5`, `deviceID=0x92041010`) |
-| **Driver Proprietário Android** | `libGLES_mali.so` (`v1.r38p1-01eac0`), OpenGL ES 3.2, Vulkan `1.3.219` (`driverVersion 38.1.0`) |
-| **Dispositivos Kernel** | `/dev/mali0` (`mali_kbase`, `crw-rw-rw-`), `/dev/dri/{card0,renderD128}` (`exynos-drm`, display KMS apenas — **sem** 3D DRM) |
+| **Driver Proprietário Android** | `libGLES_mali.so` (`v1.r38p1-01eac0`), OpenGL ES 3.2, Vulkan `1.3.219` (`driverVersion 38.1.0`) — mantido como fallback (`virgl` / `wrapper_icd`) |
+| **Driver Primário Termux (PanVK)** | **Mesa PanVK `panvk-kbase-v27.0.0`** (`Mesa 27.0.0-devel`, `git-521d5e60aa`), Vulkan **`1.3.370`** direto sobre `/dev/mali0` (`mali_kbase`, *rootless*) + **Mesa 26.3.3 Zink** (OpenGL `4.2 Core/Compat` + OpenGL ES `3.1`), instalado em staging isolado `~/.local/opt/panvk/` pelo `bootstrap.sh` |
+| **Dispositivos Kernel** | `/dev/mali0` (`mali_kbase`, `crw-rw-rw-`, `u:object_r:gpu_device:s0`), `/dev/dri/{card0,renderD128}` (`exynos-drm`, display KMS apenas — **sem** 3D DRM) |
 | **Display** | Painel 10.9" `2112×1320` (~229 PPI, `ro.sf.lcd_density=240`) @ **89.94 Hz (~90 Hz)** (`2112×1275` sem fullscreen), `BGRA_8888`, sRGB / Wide Color |
 | **Servidor X11** | `termux-x11-nightly` (X.Org `21.1.99`) com `DRI3`, `Present`, `MIT-SHM`, `GLX`, `RENDER`, `Composite`, `DAMAGE`, `RANDR` |
-| **Stack Userspace Termux** | `mesa 26.3.3`, `vulkan-loader-generic 1.4.372`, `pipetto-crypto-vulkan-icd-wrapper 0.0.2` (`mesa-vulkan-icd-swrast` removido), `virglrenderer-android 1.3.0-3`, `angle-android 2.1.24923-f09a19ce-2`, `chromium 159.0.8154.112`, `dwm 6.8` |
+| **Stack Userspace Termux** | `mesa 26.3.3`, `vulkan-loader-generic 1.4.372`, `panvk-kbase-v27.0.0` (`~/.local/opt/panvk/` + `wsi-shims/`), `pipetto-crypto-vulkan-icd-wrapper 0.0.2` (`mesa-vulkan-icd-swrast` removido), `virglrenderer-android 1.3.0-3`, `angle-android 2.1.24923-f09a19ce-2`, `chromium 159.0.8154.112`, `mpv-x 0.42.0`, `dwm 6.8` |
 
 ---
 
@@ -40,11 +41,11 @@ O relatório inicial em [`~/docs/about-gpu-2026-12-25T15-36-58-143Z.txt`](./init
 
 ---
 
-## 3. Arquitetura Escolhida: Stack Híbrida Dual-Path (Capability-Driven)
+## 3. Arquitetura Escolhida: PanVK Nativo + Zink Isolado (com Fallback VirGL)
 
-Em vez de forçar um único caminho quebrado ou hardcodar "Mali-G68", a stack foi dividida em um motor POSIX desacoplado ([`~/bin/gpu-stack`](../../bin/gpu-stack)) que sonda capacidades reais em runtime e seleciona a melhor combinação disponível para **qualquer** dispositivo.
+Em vez de forçar um único caminho frágil ou hardcodar "Mali-G68", a stack foi dividida em um motor POSIX desacoplado ([`~/bin/gpu-stack`](../../bin/gpu-stack)) que sonda capacidades reais em runtime (`VK_KHR_xcb/xlib_surface`, `VK_EXT/KHR_robustness2(nullDescriptor)`, `VK_EXT_extended_dynamic_state` e `glxinfo` vivo) e seleciona automaticamente a melhor combinação disponível para **qualquer** dispositivo.
 
-No `SM-X400` (Mali-G68 r38p1), o probing automático converge para a **Arquitetura Híbrida Isolada (Dual-Path + `gpu <app>` sob demanda)**:
+No `SM-X400` (Mali-G68 MP5 / Valhall v9), com o artefato **PanVK `mali_kbase` v27.0.0** instalado em `~/.local/opt/panvk/` pelo [`~/bin/bootstrap.sh`](../../bin/bootstrap.sh), o probing automático converge para **`panvk-zink` com isolamento de sessão (`DWM_SESSION_ISOLATE=1`)** — dispensando completamente o daemon `virgl_test_server_android` (mantido como fallback instantâneo via `gpu --profile virgl` ou `DWM_GPU_MODE=virgl`):
 
 ```text
                        +-------------------------------------------+
@@ -57,44 +58,41 @@ No `SM-X400` (Mali-G68 r38p1), o probing automático converge para a **Arquitetu
               v                                                             v
 +--------------------------------------+     +------------------------------------------+
 |  Caminho A: Vulkan Nativo (Direto)   |     |  Caminho B: Sob demanda via ~/bin/gpu    |
-|  vkcube, vkmark, mpv vulkan, etc.    |     |  gpu <app> (GLX 4.1COMPAT, EGL/GLES 3.1) |
+|  vkcube, mpv x11vk, apps Vulkan      |     |  (dmenu_run / xdg-open / gpu <app>)      |
 +------------------+-------------------+     +--------------------+---------------------+
                    |                                              |
-                   | VK_ICD_FILENAMES /                           | unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
-                   | VK_DRIVER_FILES                              | GALLIUM_DRIVER=virpipe
-                   v                                              | MESA_GL_VERSION_OVERRIDE=4.1COMPAT
-+--------------------------------------+                          | MESA_GLSL_VERSION_OVERRIDE=410
-|  vulkan-loader-generic (1.4.372)     |                          | LIBGL_KOPPER_DISABLE=1
-|  -> libvulkan_wrapper.so (WSI X11)   |                          | EGL_LOG_LEVEL=fatal
-|  (sem mesa-vulkan-icd-swrast)        |                          | MESA_EXTENSION_OVERRIDE=-GL_EXT_multisampled_render_to_texture
-+------------------+-------------------+                          v
-                   |                         +------------------------------------------+
-                   |                         |  Mesa 26.3.3 (libgallium virpipe)        |
-                   |                         +--------------------+---------------------+
-                   |                                              | Unix Socket ($TMPDIR/.virgl_test)
+                   | VK_ICD_FILENAMES / VK_DRIVER_FILES           | unset LIBGL_ALWAYS_SOFTWARE
+                   | LD_LIBRARY_PATH=~/.local/opt/panvk/wsi-shims | GALLIUM_DRIVER=zink
+                   v                                              | MESA_LOADER_DRIVER_OVERRIDE=zink
+                   |                                              | EGL_LOG_LEVEL=fatal
                    |                                              v
                    |                         +------------------------------------------+
-                   |                         |  virgl_test_server_android (native GLES) |
+                   |                         |  Mesa 26.3.3 Zink (zink_dri.so)          |
+                   |                         |  GL 4.2 Core/Compat + GLES 3.1 (sem IPC) |
                    |                         +--------------------+---------------------+
-                   v                                              v
-+--------------------------------------+     +------------------------------------------+
-|  /system/lib64/libvulkan.so          |     |  /vendor/lib64/egl/libGLES_mali.so       |
-|  -> vulkan.mali.so (r38p1, Vk 1.3)   |     |  (Android GLES 3.2 direto na Mali)       |
-+------------------+-------------------+     +--------------------+---------------------+
                    |                                              |
                    +----------------------+-----------------------+
                                           |
                                           v
                    +----------------------------------------------+
+                   |  vulkan-loader-generic (1.4.372)             |
+                   |  -> ~/.local/opt/panvk/libvulkan_panfrost.so |
+                   |     (Mesa 27.0.0-devel PanVK, Vk 1.3.370,    |
+                   |      robustness2 + EDS + XCB WSI via shims)  |
+                   +----------------------+-----------------------+
+                                          | ioctl direto (rootless, u0_a324)
+                                          v
+                   +----------------------------------------------+
                    |            /dev/mali0 (mali_kbase)           |
-                   |         ARM Mali-G68 Hardware GPU            |
+                   |      ARM Mali-G68 MC5 (Valhall v9, JM)       |
                    +----------------------------------------------+
 ```
 
-### Por que isolamento + dois caminhos simultâneos?
-- **Isolamento de apresentação (`dwm`, `st`, `dmenu`, `slstatus`):** permanecem em software (`llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`), evitando travamentos do shell gráfico caso um app 3D ou contexto GL aborte o socket VirGL.
-- **Aplicações Vulkan nativas:** executam diretamente na Mali-G68 via `libvulkan_wrapper.so` (WSI XCB/Xlib), **sem** IPC de socket e sem fallback software (`mesa-vulkan-icd-swrast` removido), atingindo **551 FPS @ 1280×720** (`vkcube`, `PRESENT_MODE_MAILBOX_KHR`).
-- **Aplicações OpenGL / GLES / Chromium sob demanda (`gpu <app>`):** executam na Mali-G68 via `Mesa virpipe` → `virgl_test_server_android` (Android GLES 3.2 nativo na Mali-G68), evitando a corrupção de atlas de glifos/ícones `R8` causada pela dupla camada ANGLE (`--angle-vulkan`) no Chromium e expondo OpenGL `4.1 (Compatibility Profile)` / GLSL `4.10` + OpenGL ES `3.1`.
+### Por que PanVK + Zink sob demanda com `dwm` isolado?
+- **Isolamento de apresentação (`dwm`, `st`, `dmenu`, `slstatus`):** permanecem em software (`llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`), pois são ferramentas Xlib/Xft/XRender 2D puras. Se qualquer app 3D falhar no driver experimental, a sessão `dwm` continua 100% íntegra.
+- **Zero daemon IPC em execução normal:** diferente do VirGL (`virgl_test_server_android`), **PanVK fala diretamente com `/dev/mali0` (`mali_kbase`) sem root** (a política SELinux Android já permite `rw` + `ioctl` em `gpu_device` para `untrusted_app`).
+- **OpenGL 4.2 Core/Compat + GLES 3.1 + Vulkan 1.3.370 nativos:** `panvk-kbase-v27.0.0` expõe `VK_EXT_robustness2` (`nullDescriptor = true`) e `VK_EXT_extended_dynamic_state{,2,3}`, destravando o **Mesa 26.3.3 Zink** com **2.2× o throughput 720p do VirGL** (**240.3 FPS** vs. **109.1 FPS** em `glxgears`) e **0 crashes WebGL2 AA** no Chromium 159.
+- **Fallback modular instantâneo:** `virgl_test_server_android` (`native`) e `wrapper_icd.aarch64.json` continuam instalados; qualquer app pode usar `gpu --profile virgl <app>` ou `gpu --profile swrast <app>` sem reiniciar o `dwm`.
 
 ---
 
@@ -102,9 +100,10 @@ No `SM-X400` (Mali-G68 r38p1), o probing automático converge para a **Arquitetu
 
 Cada workaround abaixo foi isolado e comprovado empiricamente neste tablet — nenhum é "folclore" copiado de guias genéricos.
 
-### Problema 1: Por que Panfrost / Panthor (Mesa DRM nativo) não funciona aqui?
+### Problema 1: Por que Panfrost / Panthor DRM upstream não funciona — e como PanVK `mali_kbase` resolve
 - **Causa raiz**: O kernel Android 5.15 da Samsung usa o driver proprietário `mali_kbase` (`/dev/mali0`), **não** o driver DRM upstream `panfrost`/`panthor`. Os nós `/dev/dri/card0` e `/dev/dri/renderD128` pertencem ao controlador de display `exynos-drm` (KMS 2D apenas, sem renderizador 3D).
-- **Decisão**: Acesso à GPU em userspace sem root/kernel customizado deve passar pelo driver proprietário Android (`libGLES_mali.so` / `vulkan.mali.so`) via Vulkan Wrapper ICD e/ou VirGL Android.
+- **Solução adotada (PanVK `mali_kbase`):** O build [`zenithblue-oss/panvk-kbase-android`](https://github.com/zenithblue-oss/panvk-kbase-android) (`v27.0.0`, Mesa `27.0.0-devel`, baseado no backend `kbase` do PanVK) conversa diretamente com `/dev/mali0` via `ioctl` *rootless* em userspace Bionic, destravando Vulkan `1.3.370` + **Mesa 26.3.3 Zink** (`OpenGL 4.2 Core/Compat`).
+- **Descoberta crítica de WSI X11 (`wsi-shims`):** O binário `libvulkan_panfrost-android-aarch64.so` implementa X11 WSI via `dlopen()` procurando SONAMEs versionados Linux (`libxcb.so.1`, `libxcb-shm.so.0`, `libxcb-dri3.so.0`, `libxcb-present.so.0`, `libxcb-randr.so.0`, `libxcb-sync.so.1`, `libxcb-xfixes.so.0`, `libX11-xcb.so.1`, `libxshmfence.so.1`), enquanto o Termux fornece bibliotecas sem sufixo de versão (`$PREFIX/lib/libxcb.so`, etc.). Sem esses shims, `vkcube` sofre `SIGSEGV` e Zink emite `zink: could not create swapchain`; exportar `LD_LIBRARY_PATH=$PREFIX/lib` também quebra o loader Android (`libz.so`/namespaces). A solução limpa e isolada consiste em materializar **apenas os 9 symlinks XCB/xshmfence** em `~/.local/opt/panvk/wsi-shims/` (gerenciados pelo `bootstrap.sh` e aplicados automaticamente por `gpu-stack` e `gpu`), sem jamais tocar em `$PREFIX/lib`.
 
 ### Problema 2: Por que Mesa 26.3.3 Zink falha sobre `Wrapper(Mali-G68)`?
 - **Diagnóstico empírico**:
@@ -219,26 +218,24 @@ No Samsung Galaxy Tab S10 Lite (`SM-X400`, painel 10.9" `2112×1320`, **~229 PPI
 
 | Backend / Caminho | 300×300 (`glxgears`) | 1280×720 (`glxgears` / `vkcube`) | Multi-cliente (2× `glxgears` simultâneos) | Notas |
 | --- | ---: | ---: | --- | --- |
-| **Vulkan Nativo (`Wrapper(Mali-G68)`)** | ~85.9 FPS (FIFO / VSync 90 Hz) | **551.5 FPS** (`vkcube` MAILBOX, 300 frames em 544 ms) | Direto por processo | Zero IPC, menor latência |
-| **VirGL `native` (Mali-G68 GLES 3.2)** | 251.4 FPS | **109.1 FPS** | Suportado | Melhor equilíbrio GLX/EGL/Chromium; zero `0x0502`, glifos/ícones 100% íntegros |
+| **PanVK v27.0.0 + Mesa Zink (`panvk-zink`, padrão atual)** | **388.8 FPS** | **240.3 FPS** (`glxgears`, **2.2× VirGL**) | Direto por processo (zero daemon) | **OpenGL 4.2 Core/Compat + GLES 3.1**; Chromium WebGL2 AA `[64,128,191,255]`, `ERR=0`, 0 crashes |
+| **PanVK v27.0.0 Vulkan Nativo (`panvk`)** | — | **211.6 FPS** (`vkcube` MAILBOX, 300f em 1418 ms) | Direto por processo | `Mali-G68 MC5` Vulkan `1.3.370`, `mpv x11vk` `libplacebo` verificado |
+| **Vulkan Wrapper (`Wrapper(Mali-G68)`)** | ~85.9 FPS (FIFO / VSync 90 Hz) | **551.5 FPS** (`vkcube` MAILBOX, 300 frames em 544 ms) | Direto por processo | Zero IPC; sem `robustness2`/`EDS` (inelegível para Zink) |
+| **VirGL `native` (Mali-G68 GLES 3.2, fallback)** | 251.4 FPS | 109.1 FPS | Suportado | Fallback estável via `gpu --profile virgl`; zero `0x0502` |
 | **VirGL `--angle-gl`** | 323.3 FPS | 95.5 FPS | 307.1 + 307.7 FPS | Emite erros `texImage2D 0x0502` no Chromium |
 | **VirGL `--angle-vulkan`** | 188.5 FPS | 80.3 FPS | Suportado | Corrompe atlas de glifos/ícones `R8` no Chromium; uso apenas como override manual |
-| **`llvmpipe` (CPU software baseline)** | 277.1 FPS | 71.4 FPS | Satura 8 cores CPU | Consumo alto de CPU/bateria; Chromium entra em blocklist |
+| **`llvmpipe` (CPU software baseline)** | 277.1 FPS | 71.4 FPS | Satura 8 cores CPU | Usado no isolamento do `dwm`; Chromium entra em blocklist |
 
-### 6.2 Chromium 158/159 (`chrome://gpu`) — Antes vs. Depois
+### 6.2 Chromium 158/159 (`chrome://gpu` & WebGL2) — Antes vs. Depois
 
-| Recurso | Antes (`llvmpipe`) | Depois (`Hybrid Vulkan + VirGL native`) |
-| --- | --- | --- |
-| **Canvas** | Software only (disabled) | **Hardware accelerated** |
-| **Compositing** | Software only (disabled) | **Hardware accelerated** |
-| **Multiple Raster Threads** | Disabled | **Enabled** |
-| **OpenGL** | Disabled | **Enabled** (`ANGLE_OPENGLES_EGL` / Mali-G68) |
-| **Rasterization** | Software only (disabled) | **Hardware accelerated on all pages** |
-| **WebGL / WebGL2 (incl. AA)** | Disabled / blocklisted | **Hardware accelerated** (pixel + shader verificado) |
-| **WebGPU & WebGPU interop** | Disabled | **Hardware accelerated** |
-| **GPU Process Crashes** | Crash loop → bloqueado | **0** |
-| **Video Decode / Encode** | Software only | Software only (limite arquitetural — ver §7) |
-| **DRDC / Zero-Copy** | Disabled | Disabled (limite arquitetural — ver §7) |
+| Recurso | Antes (`llvmpipe`) | Fallback (`VirGL native`) | Padrão Atual (**`PanVK v27.0.0 + Zink`**) |
+| --- | --- | --- | --- |
+| **Renderer ANGLE** | `llvmpipe` (SW) | `ANGLE_OPENGLES_EGL` (Mali GLES 3.2) | **`ANGLE (Mesa, zink Vulkan 1.3(Mali-G68 MC5 (MESA_PANVK)), OpenGL 4.2)`** |
+| **Canvas / Compositing / Rasterization** | Software only | Hardware accelerated | **Hardware accelerated** (`--use-gl=angle --use-angle=gl`) |
+| **WebGL / WebGL2 (incl. `antialias: true`)** | Disabled / blocklisted | Hardware accelerated | **Hardware accelerated** (pixel readback `[64, 128, 191, 255]`, `ERR=0`, `LOST=false`) |
+| **GPU Process Crashes** | Crash loop → bloqueado | **0** | **0** |
+| **Daemon externo requerido** | Nenhum | `virgl_test_server_android` | **Nenhum** (acesso direto *rootless* a `/dev/mali0`) |
+| **Video Decode / Encode & DRDC** | Software only / Disabled | Software only / Disabled | Software only / Disabled (limite arquitetural — ver §7) |
 
 ---
 
@@ -250,8 +247,8 @@ Para manter a stack honesta e previsível, estes são os limites estruturais **s
    - No Android, o decodificador hardware do Exynos (`android-hardware-media-c2-hal-1-2` / Codec2 / MediaCodec) é exposto via Binder/NDK Android, **não** via VA-API, VDPAU ou V4L2 M2M Linux padrão que o Chromium Linux/X11 espera. Portanto, decodificação de vídeo dentro do Chromium X11 permanece em CPU (os 4× Cortex-A78 @ 2.4 GHz lidam confortavelmente com 1080p/60 H.264/VP9 em software).
 2. **Direct Rendering Display Compositor (DRDC) / Zero-Copy DMA-BUF X11**:
    - `Termux:X11` apresenta frames via memória compartilhada (`MIT-SHM` / `libandroid-shmem`) para uma `Surface` Android; não há DRM render-node compartilhado entre `mali_kbase` e o compositor X11 para buffer-sharing zero-copy via DMA-BUF.
-3. **Desktop OpenGL 4.x Core em VirGL**:
-   - `virglrenderer-android` sobre GLES 3.2 expõe OpenGL Compat 2.1 e **OpenGL ES 3.1**. Aplicações modernas devem preferir **Vulkan** (caminho direto na Mali-G68, 1.3.219) ou **OpenGL ES 3.x / EGL**. Para jogos/apps que exigem OpenGL 4.6 via Zink, a limitação é do driver Mali `r38p1` (falta `nullDescriptor`); se o dispositivo receber driver compatível ou for migrado para hardware Adreno/Turnip, `gpu-stack` ativa Zink automaticamente.
+3. **Desktop OpenGL 4.3+ / Compute avançado no Valhall v9 (`JM`):**
+   - Com **PanVK v27.0.0 + Zink**, o Mali-G68 MC5 expõe **OpenGL 4.2 Core/Compat + GLES 3.1 + Vulkan 1.3.370** diretamente sem VirGL. Recursos de OpenGL 4.3–4.6 ainda dependem de extensões Vulkan adicionais no PanVK Valhall v9 (Job Manager), e `virglrenderer-android` continua disponível como fallback GLES 3.2 (`gpu --profile virgl <app>`).
 
 ---
 
@@ -285,9 +282,9 @@ Supervisor POSIX (`#!/bin/sh`) da sessão completa:
 
 | Dispositivo / Ambiente | Detecção Automática (`gpu-stack` em `mode=auto`) | Stack Resultante |
 | --- | --- | --- |
-| **Samsung SM-X400 / Exynos Mali-G68 (este tablet)** | `wrapper_icd` OK (Vulkan 1.3), Zink inelegível (sem `robustness2`/`EDS`), `virgl_test_server_android` presente | **Híbrido isolado**: `dwm` em `llvmpipe` + Vulkan direto (`Wrapper(Mali-G68)`) + `gpu <app>` via VirGL `native` |
-| **Android Qualcomm Adreno + Turnip** | `freedreno_icd` OK com `robustness2` + `EDS` | **`turnip` / Zink** (OpenGL 4.6 + Vulkan nativo, sem VirGL, `TU_DEBUG=noconform`) |
-| **Android Mali recente / Xclipse / PanVK com `robustness2` + `EDS`** | ICD Vulkan passa na checagem de capacidades / `glxinfo` vivo | **`zink`** (OpenGL 4.6 + Vulkan nativo, sem VirGL) |
+| **Samsung SM-X400 / Exynos Mali-G68 com PanVK (`~/.local/opt/panvk/`)** | `panfrost_icd` OK (Vulkan `1.3.370`, X11 WSI + `robustness2` + `EDS`) | **`panvk-zink` isolado**: `dwm` em `llvmpipe` + Vulkan direto (`Mali-G68 MC5`) + `gpu <app>`/`dmenu_run` via Mesa Zink (OpenGL 4.2, zero VirGL) |
+| **Android Mali sem PanVK instalado** | `wrapper_icd` OK (Vulkan 1.3), Zink inelegível, `virgl_test_server_android` presente | **Híbrido VirGL isolado**: `dwm` em `llvmpipe` + Vulkan direto (`Wrapper(Mali-G68)`) + `gpu <app>` via VirGL `native` |
+| **Android Qualcomm Adreno + Turnip** | `freedreno_icd` OK com X11 WSI + `robustness2` + `EDS` | **`turnip` / Zink** (OpenGL 4.6 + Vulkan nativo, sem VirGL, `TU_DEBUG=noconform`) |
 | **Android sem Vulkan wrapper (apenas VirGL)** | Sem ICD hardware válido, `virgl_test_server_android` presente | **`virgl`** (OpenGL/GLES em hardware) |
 | **Linux Nativo (Alpine, Arch, Debian, etc.) com `/dev/dri/renderD*`** | `platform=posix-linux` + DRM render node acessível | **`native`** (Mesa DRM/DRI3 limpo, sem overrides Termux) |
 | **Qualquer ambiente sem GPU disponível** | Sem DRM, sem Zink, sem VirGL | **`swrast`** (`llvmpipe` estável, Chromium sem `--ignore-gpu-blocklist`) |
@@ -305,10 +302,23 @@ termux-dwm.sh --bg
 # Ver status da sessão, VirGL, áudio e sonda da stack gráfica
 termux-dwm.sh --status
 
-# Executar qualquer aplicação com aceleração Mali-G68 (ou abrir direto pelo dmenu via apps.conf)
+# Executar qualquer aplicação com aceleração PanVK + Zink (padrão no SM-X400; automático via dmenu/apps.conf)
 gpu chromium-browser
-gpu glxgears
+gpu glxgears -geometry 1280x720
 gpu mpv video.mp4
+
+# Alternar perfil por aplicação sob demanda (sem reiniciar o dwm)
+gpu --profile panvk vkcube --present_mode 1          # Vulkan puro PanVK (GL isolado em llvmpipe)
+gpu --profile panvk-zink glxinfo -B                  # OpenGL 4.2 via Mesa Zink sobre PanVK
+gpu --profile virgl chromium-browser                 # Fallback instantâneo para VirGL native
+gpu --profile swrast glxgears                        # Fallback CPU llvmpipe
+
+# Reinstalar/atualizar o artefato PanVK isolado (~/.local/opt/panvk) via bootstrap
+~/bin/bootstrap.sh --with-panvk
+
+# Forçar sessão inteira em fallback VirGL ou desativar preferência PanVK
+DWM_GPU_MODE=virgl termux-dwm.sh --bg
+DWM_PREFER_PANVK=0 termux-dwm.sh --bg
 
 # Inspecionar a lista padronizada de apps acelerados e simular o dispatch sem abrir a app
 gpu --list
